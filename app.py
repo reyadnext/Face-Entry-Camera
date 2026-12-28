@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.5.0
+Face Entry Camera v1.6.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -50,7 +50,7 @@ DEFAULT_CONFIG = {
     "threshold": 75,
     "detect_threshold": 0.65,
     "recognize_cosine": 0.40,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
-    "unknown_match_cosine": 0.55,  # অচেনা প্রোফাইলে মেলানোর মিল
+    "unknown_match_cosine": 0.50,  # অচেনা প্রোফাইলে মেলানোর মিল
     "unknown_sample_seconds": 20,  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
     "admin_password_hash": "",     # প্রথম চালুতে admin123 বসে
@@ -412,7 +412,7 @@ def assign_unknown(crop_gray, save_sample=True):
     if embedding is None:
         return None
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.55))
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
     with _unknown_lock:
         conn = get_db()
         profiles = conn.execute("SELECT * FROM unknown_profiles").fetchall()
@@ -436,8 +436,10 @@ def assign_unknown(crop_gray, save_sample=True):
                                (best_id,)).fetchone()
             count = row["sample_count"]
             stored = np.array(json.loads(row["embedding"]), dtype=np.float64)
-            merged = stored * min(count, 5) + embedding
-            merged = merged / np.linalg.norm(merged)
+            merged = stored
+            if save_sample and count < 30:
+                merged = stored * min(count, 5) + embedding
+                merged = merged / np.linalg.norm(merged)
             cover = row["cover"]
             try:
                 samples = json.loads(row["sample_embeddings"] or "[]")
@@ -1341,6 +1343,100 @@ def recompute_unknown(uid):
     return True
 
 
+def backfill_unknown_embeddings():
+    """পুরনো প্রোফাইলের ছবি থেকে sample embedding তৈরি করে (একবার)।"""
+    conn = get_db()
+    rows = conn.execute("SELECT id, sample_embeddings FROM unknown_profiles").fetchall()
+    conn.close()
+    for row in rows:
+        try:
+            samples = json.loads(row["sample_embeddings"] or "[]")
+        except Exception:
+            samples = []
+        folder = os.path.join(UNKNOWN_DIR, str(row["id"]))
+        if not samples and os.path.isdir(folder) and os.listdir(folder):
+            recompute_unknown(row["id"])
+
+
+def _profile_vectors(row):
+    vectors = []
+    try:
+        vectors.append(np.array(json.loads(row["embedding"]), dtype=np.float64))
+    except Exception:
+        pass
+    try:
+        for sample in json.loads(row["sample_embeddings"] or "[]"):
+            vectors.append(np.array(sample, dtype=np.float64))
+    except Exception:
+        pass
+    return [v for v in vectors if v.size]
+
+
+def auto_merge_unknowns():
+    """একই ব্যক্তির আলাদা অচেনা প্রোফাইলগুলো এক করে দেয়।
+    কয়টা প্রোফাইল মিলিয়ে দেওয়া হলো তা ফেরত দেয়।"""
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    merged_total = 0
+    with _unknown_lock:
+        while True:
+            conn = get_db()
+            profiles = conn.execute(
+                "SELECT * FROM unknown_profiles ORDER BY sample_count DESC"
+            ).fetchall()
+            conn.close()
+            pair = None
+            for i in range(len(profiles)):
+                for j in range(i + 1, len(profiles)):
+                    score = -1.0
+                    for a in _profile_vectors(profiles[i]):
+                        for b in _profile_vectors(profiles[j]):
+                            if a.shape == b.shape:
+                                score = max(score, float(np.dot(a, b)))
+                    if score >= threshold:
+                        pair = (profiles[i], profiles[j])  # বড়টাতে ছোটটা যাবে
+                        break
+                if pair:
+                    break
+            if not pair:
+                return merged_total
+            keep, drop = pair
+            src_folder = os.path.join(UNKNOWN_DIR, str(drop["id"]))
+            dst_folder = os.path.join(UNKNOWN_DIR, str(keep["id"]))
+            os.makedirs(dst_folder, exist_ok=True)
+            if os.path.isdir(src_folder):
+                for fn in sorted(os.listdir(src_folder)):
+                    dst = os.path.join(dst_folder, fn)
+                    if os.path.exists(dst):
+                        dst = os.path.join(
+                            dst_folder, "{}_{}".format(drop["id"], fn))
+                    os.replace(os.path.join(src_folder, fn), dst)
+            conn = get_db()
+            conn.execute(
+                "UPDATE entries SET name_snapshot=? WHERE name_snapshot=?",
+                ("অচেনা #{}".format(keep["id"]),
+                 "অচেনা #{}".format(drop["id"])))
+            conn.execute(
+                "UPDATE unknown_profiles SET last_seen=MAX(last_seen, ?)"
+                " WHERE id=?", (drop["last_seen"], keep["id"]))
+            conn.commit()
+            conn.close()
+            recompute_unknown(drop["id"])  # ছবি নেই -> প্রোফাইল মুছে যাবে
+            recompute_unknown(keep["id"])
+            merged_total += 1
+
+
+@app.route("/unknown/auto-merge", methods=["POST"])
+@login_required
+def unknown_auto_merge():
+    backfill_unknown_embeddings()
+    merged = auto_merge_unknowns()
+    if merged:
+        flash("একই ব্যক্তির {}টি প্রোফাইল মিলিয়ে এক করা হয়েছে".format(merged))
+    else:
+        flash("মেলানোর মতো একই ব্যক্তির আলাদা প্রোফাইল পাওয়া যায়নি")
+    return redirect(url_for("unknown_profiles"))
+
+
 @app.route("/unknown")
 @login_required
 def unknown_profiles():
@@ -1409,7 +1505,9 @@ def unknown_profiles():
     <div class="card"><h3>👤 অচেনা প্রোফাইল</h3>
     <p class="muted">ক্যামেরায় অচেনা মুখ এলেই সফটওয়্যার নিজে নিজে ছবি জমিয়ে
     একই মানুষের ছবিগুলো একটা প্রোফাইলে গুছিয়ে রাখে। ছবি দেখে চিনতে পারলে
-    নাম ও ID দিয়ে দিন — তারপর থেকে ওই মানুষ এলে ওই নাম/ID-তেই এন্ট্রি হবে।</p></div>
+    নাম ও ID দিয়ে দিন — তারপর থেকে ওই মানুষ এলে ওই নাম/ID-তেই এন্ট্রি হবে।</p>
+    <form method="post" action="/unknown/auto-merge">
+      <button>🔀 একই ব্যক্তির প্রোফাইলগুলো এক করে দিন</button></form></div>
     {cards}
     """.format(cards=cards or
                '<div class="card"><p class="muted">এখনো কোনো অচেনা প্রোফাইল নেই। '
@@ -1608,7 +1706,7 @@ def settings():
         CONFIG["detect_threshold"] = min(0.9, max(
             0.4, request.form.get("detect_threshold", type=float) or 0.65))
         CONFIG["unknown_match_cosine"] = min(0.9, max(
-            0.2, request.form.get("unknown_match_cosine", type=float) or 0.55))
+            0.2, request.form.get("unknown_match_cosine", type=float) or 0.50))
         new_pw = request.form.get("new_password", "").strip()
         if new_pw:
             CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
@@ -1638,7 +1736,7 @@ def settings():
                cooldown=CONFIG["cooldown_minutes"],
                threshold=CONFIG["threshold"],
                detect=CONFIG.get("detect_threshold", 0.65),
-               umatch=CONFIG.get("unknown_match_cosine", 0.55),
+               umatch=CONFIG.get("unknown_match_cosine", 0.50),
                unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
@@ -1665,6 +1763,13 @@ init_db()
 train_recognizer()
 
 if __name__ == "__main__":
+    try:
+        backfill_unknown_embeddings()
+        merged = auto_merge_unknowns()
+        if merged:
+            print("একই ব্যক্তির {}টি অচেনা প্রোফাইল এক করা হয়েছে".format(merged))
+    except Exception as exc:
+        print("অচেনা প্রোফাইল মেলানো যায়নি:", exc)
     manager.sync()
     if not os.environ.get("FACE_ENTRY_NO_BROWSER"):
         threading.Timer(1.5, lambda: webbrowser.open(
