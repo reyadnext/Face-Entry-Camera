@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.7.0
+Face Entry Camera v1.7.1
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -1462,6 +1462,25 @@ def auto_merge_unknowns():
             merged_total += 1
 
 
+@app.route("/unknown/delete-all", methods=["POST"])
+@login_required
+def delete_all_unknown():
+    conn = get_db()
+    count = conn.execute("SELECT COUNT(*) c FROM unknown_profiles").fetchone()["c"]
+    conn.execute("DELETE FROM unknown_profiles")
+    conn.commit()
+    conn.close()
+    if os.path.isdir(UNKNOWN_DIR):
+        for name in os.listdir(UNKNOWN_DIR):
+            folder = os.path.join(UNKNOWN_DIR, name)
+            if os.path.isdir(folder):
+                for fn in os.listdir(folder):
+                    os.remove(os.path.join(folder, fn))
+                os.rmdir(folder)
+    flash("সব {}টি অচেনা প্রোফাইল মোছা হয়েছে".format(count))
+    return redirect(url_for("unknown_profiles"))
+
+
 @app.route("/unknown/auto-merge", methods=["POST"])
 @login_required
 def unknown_auto_merge():
@@ -1546,8 +1565,13 @@ def unknown_profiles():
     <p class="muted">ক্যামেরায় অচেনা মুখ এলেই সফটওয়্যার নিজে নিজে ছবি জমিয়ে
     একই মানুষের ছবিগুলো একটা প্রোফাইলে গুছিয়ে রাখে। ছবি দেখে চিনতে পারলে
     নাম ও ID দিয়ে দিন — তারপর থেকে ওই মানুষ এলে ওই নাম/ID-তেই এন্ট্রি হবে।</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
     <form method="post" action="/unknown/auto-merge">
-      <button>🔀 একই ব্যক্তির প্রোফাইলগুলো এক করে দিন</button></form></div>
+      <button>🔀 একই ব্যক্তির প্রোফাইলগুলো এক করে দিন</button></form>
+    <form method="post" action="/unknown/delete-all"
+          onsubmit="return confirm('সব অচেনা প্রোফাইল ও তাদের সব ছবি মুছে ফেলবেন? এন্ট্রি লগ থেকে যাবে।')">
+      <button class="danger">🗑️ সব অচেনা প্রোফাইল একসাথে মুছুন</button></form>
+    </div></div>
     {cards}
     """.format(cards=cards or
                '<div class="card"><p class="muted">এখনো কোনো অচেনা প্রোফাইল নেই। '
