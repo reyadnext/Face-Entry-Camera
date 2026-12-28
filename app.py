@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.0.0
+Face Entry Camera v1.0.1
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -715,6 +715,50 @@ def settings():
         flash("সেটিংস সেভ হয়েছে")
         return redirect(url_for("settings"))
     body = """
+    <div class="card"><h3>🎥 IP ক্যামেরার RTSP লিংক বানান</h3>
+    <p class="muted">ক্যামেরার তথ্য বসিয়ে বোতাম চাপলেই নিচের "ক্যামেরা সোর্স" ঘরে
+    লিংক বসে যাবে, তারপর "সেভ করুন" চাপুন। Dahua ক্যামেরার ডিফল্ট IP সাধারণত
+    <b>192.168.1.108</b> (বদলানো থাকলে Dahua ConfigTool বা রাউটারের
+    connected devices তালিকায় আসল IP দেখা যাবে)।</p>
+    <label>ক্যামেরার ব্র্যান্ড</label>
+    <select id="cam_brand">
+      <option value="dahua" selected>Dahua</option>
+      <option value="hikvision">Hikvision</option>
+      <option value="generic">অন্যান্য / সাধারণ</option>
+    </select>
+    <label>ক্যামেরার IP</label>
+    <input id="cam_ip" placeholder="192.168.1.108">
+    <label>ক্যামেরার Username</label>
+    <input id="cam_user" value="admin">
+    <label>ক্যামেরার Password</label>
+    <input id="cam_pass" type="password" placeholder="ক্যামেরার পাসওয়ার্ড">
+    <label>Channel (একটি ক্যামেরা হলে 1; NVR হলে কোন ক্যামেরা নম্বর)</label>
+    <input id="cam_channel" type="number" min="1" value="1">
+    <button type="button" onclick="buildRtsp()">🔗 RTSP লিংক বানিয়ে বসান</button>
+    <span id="rtsp_msg" class="ok"></span>
+    <script>
+    function buildRtsp() {{
+      var brand = document.getElementById('cam_brand').value;
+      var ip = document.getElementById('cam_ip').value.trim();
+      var user = encodeURIComponent(document.getElementById('cam_user').value.trim() || 'admin');
+      var pass = encodeURIComponent(document.getElementById('cam_pass').value);
+      var ch = document.getElementById('cam_channel').value || '1';
+      if (!ip) {{ alert('ক্যামেরার IP বসান'); return; }}
+      var url;
+      if (brand === 'dahua') {{
+        url = 'rtsp://' + user + ':' + pass + '@' + ip +
+              ':554/cam/realmonitor?channel=' + ch + '&subtype=1';
+      }} else if (brand === 'hikvision') {{
+        url = 'rtsp://' + user + ':' + pass + '@' + ip +
+              ':554/Streaming/Channels/' + ch + '02';
+      }} else {{
+        url = 'rtsp://' + user + ':' + pass + '@' + ip + ':554/stream1';
+      }}
+      document.getElementsByName('camera_source')[0].value = url;
+      document.getElementById('rtsp_msg').textContent =
+        'লিংক বসানো হয়েছে — এখন নিচে "সেভ করুন" চাপুন';
+    }}
+    </script></div>
     <div class="card"><h3>⚙️ সেটিংস</h3><form method="post">
     <label>ক্যামেরা সোর্স — ওয়েবক্যাম হলে 0, IP ক্যামেরা হলে RTSP লিংক</label>
     <input name="camera_source" value="{source}"
