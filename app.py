@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.0.2
+Face Entry Camera v1.1.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -99,12 +99,40 @@ def init_db():
             name_snapshot TEXT NOT NULL,
             entry_time TEXT NOT NULL,
             photo_path TEXT DEFAULT '',
-            distance REAL
+            distance REAL,
+            camera_id INTEGER,
+            camera_name TEXT DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_entries_time ON entries(entry_time);
+        CREATE TABLE IF NOT EXISTS cameras (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            source TEXT NOT NULL,
+            enabled INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
     """)
+    # পুরনো ডেটাবেসে নতুন কলাম যোগ (v1.1 মাইগ্রেশন)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(entries)")]
+    if "camera_id" not in cols:
+        conn.execute("ALTER TABLE entries ADD COLUMN camera_id INTEGER")
+    if "camera_name" not in cols:
+        conn.execute("ALTER TABLE entries ADD COLUMN camera_name TEXT DEFAULT ''")
+    # প্রথমবার: আগের একক ক্যামেরা সেটিং থেকে প্রথম ক্যামেরা তৈরি
+    if conn.execute("SELECT COUNT(*) FROM cameras").fetchone()[0] == 0:
+        conn.execute(
+            "INSERT INTO cameras(name, source, enabled, created_at) VALUES(?,?,1,?)",
+            ("ক্যামেরা ১", str(CONFIG.get("camera_source", "0")),
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
     conn.close()
+
+
+def list_cameras():
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM cameras ORDER BY id").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 def person_names():
@@ -176,18 +204,19 @@ def recognize(face_gray):
     return None, float(distance)
 
 
-def log_entry(person_id, name, frame, distance):
+def log_entry(person_id, name, frame, distance, camera_id=None, camera_name=""):
     now = datetime.now()
     ts = now.strftime("%Y-%m-%d %H:%M:%S")
-    fname = "{}_{}_{}.jpg".format(now.strftime("%Y%m%d_%H%M%S"),
-                                  person_id if person_id else "unknown",
-                                  secrets.token_hex(3))
+    fname = "{}_{}_{}_{}.jpg".format(now.strftime("%Y%m%d_%H%M%S"),
+                                     person_id if person_id else "unknown",
+                                     camera_id if camera_id else 0,
+                                     secrets.token_hex(3))
     cv2.imwrite(os.path.join(SNAP_DIR, fname), frame)
     conn = get_db()
     conn.execute(
-        "INSERT INTO entries(person_id, name_snapshot, entry_time, photo_path, distance)"
-        " VALUES(?,?,?,?,?)",
-        (person_id, name, ts, fname, distance))
+        "INSERT INTO entries(person_id, name_snapshot, entry_time, photo_path,"
+        " distance, camera_id, camera_name) VALUES(?,?,?,?,?,?,?)",
+        (person_id, name, ts, fname, distance, camera_id, camera_name))
     conn.commit()
     conn.close()
     return ts
@@ -199,7 +228,7 @@ def placeholder_frame(text="Camera not connected"):
     frame[:] = (30, 30, 30)
     cv2.putText(frame, text, (40, 230), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                 (200, 200, 200), 2)
-    cv2.putText(frame, "Settings page-e camera source check korun", (40, 275),
+    cv2.putText(frame, "Cameras page-e source check korun", (40, 275),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (150, 150, 150), 1)
     return frame
 
@@ -207,7 +236,10 @@ def placeholder_frame(text="Camera not connected"):
 class Camera:
     """ব্যাকগ্রাউন্ড থ্রেডে ক্যামেরা পড়ে, ফেস চেনে, এন্ট্রি লগ করে।"""
 
-    def __init__(self):
+    def __init__(self, cam_id=0, name="", source="0"):
+        self.cam_id = cam_id
+        self.name = name
+        self.source = source
         self.lock = threading.Lock()
         self.latest_jpeg = None
         self.raw_frame = None
@@ -225,11 +257,11 @@ class Camera:
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    def restart(self):
+    def stop(self):
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
-        self.start()
+        self.connected = False
 
     def _open(self, source):
         if str(source).strip().isdigit():
@@ -243,7 +275,7 @@ class Camera:
         names = person_names()
         names_refresh = time.time()
         while not self._stop.is_set():
-            source = CONFIG["camera_source"]
+            source = self.source
             cap = self._open(source)
             if not cap.isOpened():
                 self.connected = False
@@ -313,7 +345,7 @@ class Camera:
                     now - self._last_entry.get(key, 0) >= cooldown:
                 if pid is not None or CONFIG["log_unknown"]:
                     log_entry(pid, name if pid else "অচেনা (Unknown)",
-                              frame, distance)
+                              frame, distance, self.cam_id, self.name)
                     self._last_entry[key] = now
         for key in list(self._seen_streak):
             if key not in seen_now:
@@ -324,7 +356,44 @@ class Camera:
         return frame
 
 
-camera = Camera()
+class CameraManager:
+    """সব চালু ক্যামেরার worker একসাথে চালায়; DB বদলালে sync করে।"""
+
+    def __init__(self):
+        self.workers = {}
+        self._lock = threading.Lock()
+
+    def sync(self):
+        desired = {c["id"]: c for c in list_cameras() if c["enabled"]}
+        with self._lock:
+            for cam_id in list(self.workers):
+                worker = self.workers[cam_id]
+                want = desired.get(cam_id)
+                if want is None or want["source"] != worker.source \
+                        or want["name"] != worker.name:
+                    worker.stop()
+                    del self.workers[cam_id]
+            for cam_id, cam in desired.items():
+                if cam_id not in self.workers:
+                    worker = Camera(cam_id, cam["name"], cam["source"])
+                    worker.start()
+                    self.workers[cam_id] = worker
+
+    def get(self, cam_id):
+        return self.workers.get(cam_id)
+
+    def first(self):
+        for cam_id in sorted(self.workers):
+            return self.workers[cam_id]
+        return None
+
+    def counts(self):
+        total = len(self.workers)
+        online = sum(1 for w in self.workers.values() if w.connected)
+        return online, total
+
+
+manager = CameraManager()
 
 
 # ---------------------------------------------------------------- web UI
@@ -360,10 +429,13 @@ def page(title, body):
                          for f in flashes)
     nav = ""
     if session.get("logged_in"):
-        status = ('<span class="ok">● ক্যামেরা চলছে</span>' if camera.connected
-                  else '<span class="bad">● ক্যামেরা বন্ধ</span>')
+        online, total = manager.counts()
+        status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
+                  if online else
+                  '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
         nav = ("<nav><b>📷 Face Entry</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
+               '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a><a href="/entries">এন্ট্রি লগ</a>'
                '<a href="/settings">সেটিংস</a>'
                '<span style="margin-left:auto">{}</span>'
@@ -430,11 +502,13 @@ def dashboard():
         "SELECT * FROM entries ORDER BY id DESC LIMIT 10").fetchall()
     conn.close()
     rows = "".join(
-        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>".format(
-            html.escape(r["name_snapshot"]), html.escape(r["entry_time"]),
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+            html.escape(r["name_snapshot"]),
+            html.escape(r["camera_name"] or "-"),
+            html.escape(r["entry_time"]),
             ('<img class="thumb" src="/snapshot/{}">'.format(r["photo_path"]))
             if r["photo_path"] else "")
-        for r in recent) or '<tr><td colspan="3" class="muted">এখনো কোনো এন্ট্রি নেই</td></tr>'
+        for r in recent) or '<tr><td colspan="4" class="muted">এখনো কোনো এন্ট্রি নেই</td></tr>'
     body = """
     <div class="grid">
       <div class="card"><div class="stat">{persons}</div>নিবন্ধিত ব্যক্তি</div>
@@ -443,7 +517,7 @@ def dashboard():
       <div class="card"><div class="stat">{total}</div>মোট এন্ট্রি (সবসময়)</div>
     </div>
     <div class="card"><h3>সর্বশেষ এন্ট্রি</h3>
-    <table><tr><th>নাম</th><th>সময়</th><th>ছবি</th></tr>{rows}</table>
+    <table><tr><th>নাম</th><th>ক্যামেরা</th><th>সময়</th><th>ছবি</th></tr>{rows}</table>
     <p><a class="btn" href="/live">লাইভ ক্যামেরা দেখুন</a>
        <a class="btn" href="/entries">সব এন্ট্রি লগ</a></p></div>
     """.format(rows=rows, **stats)
@@ -456,29 +530,59 @@ def live():
     names = person_names()
     options = "".join('<option value="{}">{}</option>'.format(pid, html.escape(n))
                       for pid, n in sorted(names.items()))
+    cams = list_cameras()
+    cam_options = "".join(
+        '<option value="{}">{}</option>'.format(c["id"], html.escape(c["name"]))
+        for c in cams if c["enabled"])
+    cards = ""
+    for c in cams:
+        worker = manager.get(c["id"])
+        if not c["enabled"]:
+            status = '<span class="muted">● বন্ধ রাখা হয়েছে</span>'
+            img = ""
+        elif worker and worker.connected:
+            status = '<span class="ok">● চলছে</span>'
+            img = '<img class="live" src="/video_feed/{}">'.format(c["id"])
+        else:
+            status = '<span class="bad">● কানেক্ট হচ্ছে না</span>'
+            img = '<img class="live" src="/video_feed/{}">'.format(c["id"])
+        cards += ('<div class="card"><h3>📹 {} {}</h3>{}</div>'
+                  .format(html.escape(c["name"]), status, img))
+    if not cams:
+        cards = ('<div class="card"><p>কোনো ক্যামেরা যোগ করা হয়নি। '
+                 '<a href="/cameras" style="color:#38bdf8">ক্যামেরা পেজে</a> '
+                 'গিয়ে যোগ করুন।</p></div>')
     body = """
-    <div class="card"><h3>📹 লাইভ ক্যামেরা</h3>
-    <img class="live" src="/video_feed">
-    <p class="muted">ক্যামেরার সামনে মুখ এলে সবুজ বাক্সে নাম দেখাবে এবং সময়সহ
-    এন্ট্রি লগে জমা হবে। অচেনা মুখে লাল বাক্স (Unknown)।</p></div>
+    {cards}
+    <p class="muted">ক্যামেরার সামনে মুখ এলে সবুজ বাক্সে নাম দেখাবে এবং সময় ও
+    ক্যামেরার নামসহ এন্ট্রি লগে জমা হবে। অচেনা মুখে লাল বাক্স (Unknown)।</p>
     <div class="card"><h3>ক্যামেরা থেকে মুখের ছবি তোলা (নিবন্ধন)</h3>
     <p class="muted">ব্যক্তিকে ক্যামেরার সামনে দাঁড় করিয়ে বোতাম চাপুন — পরপর ১০টি
     ছবি নেওয়া হবে। ভালো চেনার জন্য মাথা সামান্য ডানে-বামে ঘোরাতে বলুন।
     মোট ২০-৩০টি ছবি হলে সবচেয়ে ভালো চেনে।</p>
     <form method="post" action="/capture">
       <label>ব্যক্তি বাছুন</label><select name="person_id">{options}</select>
+      <label>কোন ক্যামেরা থেকে তুলবেন</label>
+      <select name="camera_id">{cam_options}</select>
       <button>📸 ১০টি ছবি তুলুন</button></form></div>
-    """.format(options=options or '<option value="">আগে ব্যক্তি যোগ করুন</option>')
+    """.format(cards=cards,
+               options=options or '<option value="">আগে ব্যক্তি যোগ করুন</option>',
+               cam_options=cam_options or '<option value="">ক্যামেরা নেই</option>')
     return page("লাইভ ক্যামেরা", body)
 
 
 @app.route("/video_feed")
+@app.route("/video_feed/<int:cam_id>")
 @login_required
-def video_feed():
+def video_feed(cam_id=None):
+    worker = manager.get(cam_id) if cam_id else manager.first()
+
     def gen():
         while True:
-            with camera.lock:
-                jpeg = camera.latest_jpeg
+            jpeg = None
+            if worker is not None:
+                with worker.lock:
+                    jpeg = worker.latest_jpeg
             if jpeg is None:
                 ok, buf = cv2.imencode(".jpg", placeholder_frame())
                 jpeg = buf.tobytes()
@@ -504,10 +608,13 @@ def capture():
     if not pid or pid not in person_names():
         flash("আগে ব্যক্তি যোগ করুন")
         return redirect(url_for("persons"))
+    worker = manager.get(request.form.get("camera_id", type=int)) or manager.first()
     saved = 0
     for _ in range(10):
-        with camera.lock:
-            frame = None if camera.raw_frame is None else camera.raw_frame.copy()
+        frame = None
+        if worker is not None:
+            with worker.lock:
+                frame = None if worker.raw_frame is None else worker.raw_frame.copy()
         if frame is not None:
             gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
             faces = detect_faces(gray)
@@ -641,10 +748,12 @@ def entries():
     conn.close()
     rows = ""
     for r in rows_db:
-        rows += """<tr><td>{}</td><td>{}</td><td>{}</td>
+        rows += """<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td>
         <td><form class="inline" method="post" action="/entries/{}/delete">
         <button class="danger">মুছুন</button></form></td></tr>""".format(
-            html.escape(r["name_snapshot"]), html.escape(r["entry_time"]),
+            html.escape(r["name_snapshot"]),
+            html.escape(r["camera_name"] or "-"),
+            html.escape(r["entry_time"]),
             ('<a href="/snapshot/{0}"><img class="thumb" src="/snapshot/{0}"></a>'
              .format(r["photo_path"])) if r["photo_path"] else "", r["id"])
     body = """
@@ -655,10 +764,10 @@ def entries():
       <button>খুঁজুন</button>
       <a class="btn" href="/entries/export.csv?date={day}&q={q}">CSV ডাউনলোড</a>
     </form>
-    <table><tr><th>নাম</th><th>এন্ট্রির সময়</th><th>ছবি</th><th></th></tr>{rows}</table>
+    <table><tr><th>নাম</th><th>ক্যামেরা</th><th>এন্ট্রির সময়</th><th>ছবি</th><th></th></tr>{rows}</table>
     </div>""".format(day=html.escape(request.args.get("date", "")),
                      q=html.escape(request.args.get("q", "")),
-                     rows=rows or '<tr><td colspan="4" class="muted">কোনো এন্ট্রি নেই</td></tr>')
+                     rows=rows or '<tr><td colspan="5" class="muted">কোনো এন্ট্রি নেই</td></tr>')
     return page("এন্ট্রি লগ", body)
 
 
@@ -671,9 +780,9 @@ def entries_csv():
     conn.close()
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["Name", "Entry Time", "Photo"])
+    writer.writerow(["Name", "Camera", "Entry Time", "Photo"])
     for r in rows:
-        writer.writerow([r["name_snapshot"], r["entry_time"], r["photo_path"]])
+        writer.writerow([r["name_snapshot"], r["camera_name"] or "", r["entry_time"], r["photo_path"]])
     return Response("\ufeff" + out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition":
                              "attachment; filename=entry-log.csv"})
@@ -695,50 +804,73 @@ def snapshot(filename):
     return send_from_directory(SNAP_DIR, os.path.basename(filename))
 
 
-@app.route("/settings", methods=["GET", "POST"])
+@app.route("/cameras", methods=["GET", "POST"])
 @login_required
-def settings():
+def cameras():
     if request.method == "POST":
-        old_source = CONFIG["camera_source"]
-        CONFIG["camera_source"] = request.form.get("camera_source", "0").strip() or "0"
-        CONFIG["cooldown_minutes"] = max(
-            0, request.form.get("cooldown_minutes", type=float) or 0)
-        CONFIG["threshold"] = min(120, max(
-            30, request.form.get("threshold", type=float) or 75))
-        CONFIG["log_unknown"] = bool(request.form.get("log_unknown"))
-        new_pw = request.form.get("new_password", "").strip()
-        if new_pw:
-            CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
-        save_config(CONFIG)
-        if CONFIG["camera_source"] != old_source:
-            camera.restart()
-        flash("সেটিংস সেভ হয়েছে")
-        return redirect(url_for("settings"))
+        name = request.form.get("name", "").strip()
+        source = request.form.get("source", "").strip()
+        if name and source:
+            conn = get_db()
+            conn.execute(
+                "INSERT INTO cameras(name, source, enabled, created_at)"
+                " VALUES(?,?,1,?)",
+                (name, source, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            conn.commit()
+            conn.close()
+            manager.sync()
+            flash("'{}' ক্যামেরা যোগ হয়েছে".format(name))
+        else:
+            flash("ক্যামেরার নাম ও সোর্স দুটোই লাগবে")
+        return redirect(url_for("cameras"))
+    rows = ""
+    for c in list_cameras():
+        worker = manager.get(c["id"])
+        if not c["enabled"]:
+            status = '<span class="muted">● বন্ধ রাখা</span>'
+        elif worker and worker.connected:
+            status = '<span class="ok">● চলছে</span>'
+        else:
+            status = '<span class="bad">● কানেক্ট হচ্ছে না</span>'
+        rows += """<tr><td><b>{name}</b><br>{status}</td>
+        <td><form method="post" action="/cameras/{cid}/edit">
+          <input name="name" value="{name}" style="margin:0 0 6px">
+          <input name="source" type="password" value="{source}" style="margin:0 0 6px">
+          <button>সেভ</button></form></td>
+        <td><form class="inline" method="post" action="/cameras/{cid}/toggle">
+          <button>{toggle}</button></form>
+        <form class="inline" method="post" action="/cameras/{cid}/delete"
+          onsubmit="return confirm('ক্যামেরাটা মুছে ফেলবেন? পুরনো এন্ট্রি লগ থেকে যাবে।')">
+          <button class="danger">মুছুন</button></form></td></tr>""".format(
+            name=html.escape(c["name"]), status=status, cid=c["id"],
+            source=html.escape(c["source"], quote=True),
+            toggle="বন্ধ করুন" if c["enabled"] else "চালু করুন")
     body = """
-    <div class="card"><h3>🎥 IP ক্যামেরার RTSP লিংক বানান</h3>
-    <p class="muted">ক্যামেরার তথ্য বসিয়ে বোতাম চাপলেই নিচের "ক্যামেরা সোর্স" ঘরে
-    লিংক বসে যাবে, তারপর "সেভ করুন" চাপুন। Dahua ক্যামেরার ডিফল্ট IP সাধারণত
-    <b>192.168.1.108</b> (বদলানো থাকলে Dahua ConfigTool বা রাউটারের
-    connected devices তালিকায় আসল IP দেখা যাবে)।<br>
-    <b>NVR থেকে সরাসরি নিতে চাইলে:</b> IP-র জায়গায় <b>NVR-এর IP</b>,
-    username/password-এ <b>NVR-এর</b> username/password, আর Channel-এ
-    দরজার ক্যামেরাটা NVR-এ কত নম্বর ক্যামেরা সেটা বসান।</p>
+    <div class="card"><h3>➕ নতুন ক্যামেরা যোগ করুন</h3>
+    <p class="muted">NVR থেকে নিলে: IP-তে <b>NVR-এর IP</b>, username/password-এ
+    <b>NVR-এর</b> তথ্য, Channel-এ ওই ক্যামেরার নম্বর। প্রতিটা দরজার ক্যামেরার জন্য
+    আলাদা করে যোগ করুন (Channel বদলে বদলে) — সবগুলো একসাথে চলবে।
+    Dahua ক্যামেরার ডিফল্ট IP সাধারণত <b>192.168.1.108</b>।</p>
     <label>ক্যামেরার ব্র্যান্ড</label>
     <select id="cam_brand">
       <option value="dahua" selected>Dahua</option>
       <option value="hikvision">Hikvision</option>
       <option value="generic">অন্যান্য / সাধারণ</option>
     </select>
-    <label>ক্যামেরার IP (NVR থেকে নিলে NVR-এর IP)</label>
+    <label>IP (NVR থেকে নিলে NVR-এর IP)</label>
     <input id="cam_ip" placeholder="192.168.1.108">
-    <label>Username (NVR থেকে নিলে NVR-এর username)</label>
-    <input id="cam_user" value="admin">
-    <label>Password (NVR থেকে নিলে NVR-এর password)</label>
-    <input id="cam_pass" type="password" placeholder="পাসওয়ার্ড">
-    <label>Channel (একটি ক্যামেরা হলে 1; NVR হলে কোন ক্যামেরা নম্বর)</label>
+    <label>Username</label><input id="cam_user" value="admin">
+    <label>Password</label><input id="cam_pass" type="password">
+    <label>Channel (NVR-এ ক্যামেরার নম্বর)</label>
     <input id="cam_channel" type="number" min="1" value="1">
     <button type="button" onclick="buildRtsp()">🔗 RTSP লিংক বানিয়ে বসান</button>
     <span id="rtsp_msg" class="ok"></span>
+    <form method="post" style="margin-top:16px">
+      <label>ক্যামেরার নাম (যেমন: প্রধান দরজা)</label>
+      <input name="name" required placeholder="প্রধান দরজা">
+      <label>ক্যামেরা সোর্স (RTSP লিংক, অথবা ওয়েবক্যাম হলে 0)</label>
+      <input name="source" required placeholder="rtsp://admin:password@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1">
+      <button>ক্যামেরা যোগ করুন</button></form>
     <script>
     function buildRtsp() {{
       var brand = document.getElementById('cam_brand').value;
@@ -746,7 +878,7 @@ def settings():
       var user = encodeURIComponent(document.getElementById('cam_user').value.trim() || 'admin');
       var pass = encodeURIComponent(document.getElementById('cam_pass').value);
       var ch = document.getElementById('cam_channel').value || '1';
-      if (!ip) {{ alert('ক্যামেরার IP বসান'); return; }}
+      if (!ip) {{ alert('IP বসান'); return; }}
       var url;
       if (brand === 'dahua') {{
         url = 'rtsp://' + user + ':' + pass + '@' + ip +
@@ -757,20 +889,79 @@ def settings():
       }} else {{
         url = 'rtsp://' + user + ':' + pass + '@' + ip + ':554/stream1';
       }}
-      document.getElementsByName('camera_source')[0].value = url;
+      document.getElementsByName('source')[0].value = url;
       document.getElementById('rtsp_msg').textContent =
-        'লিংক বসানো হয়েছে — এখন নিচে "সেভ করুন" চাপুন';
+        'লিংক বসানো হয়েছে — নাম দিয়ে "ক্যামেরা যোগ করুন" চাপুন';
     }}
     </script></div>
-    <div class="card"><h3>⚙️ সেটিংস</h3><form method="post">
-    <label>ক্যামেরা সোর্স — ওয়েবক্যাম হলে 0, IP ক্যামেরা হলে RTSP লিংক</label>
-    <input name="camera_source" value="{source}"
-      placeholder="rtsp://admin:password@192.168.1.10:554/stream1">
-    <p class="muted">Hikvision: rtsp://user:pass@IP:554/Streaming/Channels/101<br>
-    Dahua: rtsp://user:pass@IP:554/cam/realmonitor?channel=1&amp;subtype=0<br>
-    সাধারণ: rtsp://user:pass@IP:554/stream1 — ক্যামেরার ম্যানুয়ালে RTSP ঠিকানা থাকে।
-    সাব-স্ট্রিম (subtype=1 / Channels/102) নিলে PC-তে চাপ কম পড়ে।</p>
-    <label>একই ব্যক্তির দুই এন্ট্রির মাঝে বিরতি (মিনিট)</label>
+    <div class="card"><h3>🎥 সব ক্যামেরা</h3>
+    <table><tr><th>নাম ও অবস্থা</th><th>নাম / সোর্স বদলান</th><th></th></tr>
+    {rows}</table></div>
+    """.format(rows=rows or '<tr><td colspan="3" class="muted">ক্যামেরা নেই</td></tr>')
+    return page("ক্যামেরা", body)
+
+
+@app.route("/cameras/<int:cid>/edit", methods=["POST"])
+@login_required
+def edit_camera(cid):
+    name = request.form.get("name", "").strip()
+    source = request.form.get("source", "").strip()
+    if name and source:
+        conn = get_db()
+        conn.execute("UPDATE cameras SET name=?, source=? WHERE id=?",
+                     (name, source, cid))
+        conn.commit()
+        conn.close()
+        manager.sync()
+        flash("ক্যামেরা আপডেট হয়েছে")
+    return redirect(url_for("cameras"))
+
+
+@app.route("/cameras/<int:cid>/toggle", methods=["POST"])
+@login_required
+def toggle_camera(cid):
+    conn = get_db()
+    conn.execute("UPDATE cameras SET enabled = 1 - enabled WHERE id=?", (cid,))
+    conn.commit()
+    conn.close()
+    manager.sync()
+    return redirect(url_for("cameras"))
+
+
+@app.route("/cameras/<int:cid>/delete", methods=["POST"])
+@login_required
+def delete_camera(cid):
+    conn = get_db()
+    conn.execute("DELETE FROM cameras WHERE id=?", (cid,))
+    conn.commit()
+    conn.close()
+    manager.sync()
+    flash("ক্যামেরা মুছে ফেলা হয়েছে")
+    return redirect(url_for("cameras"))
+
+
+@app.route("/settings", methods=["GET", "POST"])
+@login_required
+def settings():
+    if request.method == "POST":
+        CONFIG["cooldown_minutes"] = max(
+            0, request.form.get("cooldown_minutes", type=float) or 0)
+        CONFIG["threshold"] = min(120, max(
+            30, request.form.get("threshold", type=float) or 75))
+        CONFIG["log_unknown"] = bool(request.form.get("log_unknown"))
+        new_pw = request.form.get("new_password", "").strip()
+        if new_pw:
+            CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
+        save_config(CONFIG)
+        flash("সেটিংস সেভ হয়েছে")
+        return redirect(url_for("settings"))
+    online, total = manager.counts()
+    body = """
+    <div class="card"><h3>⚙️ সেটিংস</h3>
+    <p class="muted">ক্যামেরা যোগ/বদল <a href="/cameras" style="color:#38bdf8">
+    ক্যামেরা পেজে</a> করুন। এখন {online}/{total} ক্যামেরা চলছে।</p>
+    <form method="post">
+    <label>একই ব্যক্তির একই ক্যামেরায় দুই এন্ট্রির মাঝে বিরতি (মিনিট)</label>
     <input name="cooldown_minutes" type="number" step="0.5" min="0" value="{cooldown}">
     <label>চেনার কড়াকড়ি (30–120; কম = কড়া, ভুল চেনা কম; বেশি = সহজে চেনে)</label>
     <input name="threshold" type="number" min="30" max="120" value="{threshold}">
@@ -778,14 +969,11 @@ def settings():
       অচেনা মুখও এন্ট্রি লগে রাখুন (ছবিসহ)</label>
     <label>নতুন admin password (বদলাতে না চাইলে খালি রাখুন)</label>
     <input name="new_password" type="password">
-    <button>সেভ করুন</button></form>
-    <p class="muted">ক্যামেরা অবস্থা: {status}{error}</p></div>
-    """.format(source=html.escape(str(CONFIG["camera_source"])),
+    <button>সেভ করুন</button></form></div>
+    """.format(online=online, total=total,
                cooldown=CONFIG["cooldown_minutes"],
                threshold=CONFIG["threshold"],
-               unknown="checked" if CONFIG["log_unknown"] else "",
-               status="চলছে ✓" if camera.connected else "বন্ধ",
-               error=(" — " + html.escape(camera.last_error)) if camera.last_error else "")
+               unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
 
@@ -794,8 +982,10 @@ def settings():
 def api_status():
     conn = get_db()
     today = date.today().isoformat()
+    online, total = manager.counts()
     data = {
-        "camera_connected": camera.connected,
+        "cameras_online": online,
+        "cameras_total": total,
         "persons": conn.execute("SELECT COUNT(*) c FROM persons").fetchone()["c"],
         "today_entries": conn.execute(
             "SELECT COUNT(*) c FROM entries WHERE entry_time LIKE ?",
@@ -809,7 +999,7 @@ init_db()
 train_recognizer()
 
 if __name__ == "__main__":
-    camera.start()
+    manager.sync()
     if not os.environ.get("FACE_ENTRY_NO_BROWSER"):
         threading.Timer(1.5, lambda: webbrowser.open(
             "http://localhost:5000")).start()
