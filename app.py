@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.6.0
+Face Entry Camera v1.6.1
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -1355,6 +1355,8 @@ def backfill_unknown_embeddings():
             samples = []
         folder = os.path.join(UNKNOWN_DIR, str(row["id"]))
         if not samples and os.path.isdir(folder) and os.listdir(folder):
+            print("অচেনা প্রোফাইল #{}-এর ছবি মেলানোর জন্য তৈরি হচ্ছে...".format(
+                row["id"]), flush=True)
             recompute_unknown(row["id"])
 
 
@@ -1384,14 +1386,17 @@ def auto_merge_unknowns():
                 "SELECT * FROM unknown_profiles ORDER BY sample_count DESC"
             ).fetchall()
             conn.close()
+            matrices = {}
+            for p in profiles:
+                vectors = [v for v in _profile_vectors(p) if v.shape == (128,)]
+                matrices[p["id"]] = (np.array(vectors) if vectors
+                                     else np.zeros((0, 128)))
             pair = None
             for i in range(len(profiles)):
                 for j in range(i + 1, len(profiles)):
-                    score = -1.0
-                    for a in _profile_vectors(profiles[i]):
-                        for b in _profile_vectors(profiles[j]):
-                            if a.shape == b.shape:
-                                score = max(score, float(np.dot(a, b)))
+                    a = matrices[profiles[i]["id"]]
+                    b = matrices[profiles[j]["id"]]
+                    score = float(np.max(a @ b.T)) if a.size and b.size else -1.0
                     if score >= threshold:
                         pair = (profiles[i], profiles[j])  # বড়টাতে ছোটটা যাবে
                         break
