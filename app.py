@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.0.1
+Face Entry Camera v1.0.2
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -719,19 +719,22 @@ def settings():
     <p class="muted">ক্যামেরার তথ্য বসিয়ে বোতাম চাপলেই নিচের "ক্যামেরা সোর্স" ঘরে
     লিংক বসে যাবে, তারপর "সেভ করুন" চাপুন। Dahua ক্যামেরার ডিফল্ট IP সাধারণত
     <b>192.168.1.108</b> (বদলানো থাকলে Dahua ConfigTool বা রাউটারের
-    connected devices তালিকায় আসল IP দেখা যাবে)।</p>
+    connected devices তালিকায় আসল IP দেখা যাবে)।<br>
+    <b>NVR থেকে সরাসরি নিতে চাইলে:</b> IP-র জায়গায় <b>NVR-এর IP</b>,
+    username/password-এ <b>NVR-এর</b> username/password, আর Channel-এ
+    দরজার ক্যামেরাটা NVR-এ কত নম্বর ক্যামেরা সেটা বসান।</p>
     <label>ক্যামেরার ব্র্যান্ড</label>
     <select id="cam_brand">
       <option value="dahua" selected>Dahua</option>
       <option value="hikvision">Hikvision</option>
       <option value="generic">অন্যান্য / সাধারণ</option>
     </select>
-    <label>ক্যামেরার IP</label>
+    <label>ক্যামেরার IP (NVR থেকে নিলে NVR-এর IP)</label>
     <input id="cam_ip" placeholder="192.168.1.108">
-    <label>ক্যামেরার Username</label>
+    <label>Username (NVR থেকে নিলে NVR-এর username)</label>
     <input id="cam_user" value="admin">
-    <label>ক্যামেরার Password</label>
-    <input id="cam_pass" type="password" placeholder="ক্যামেরার পাসওয়ার্ড">
+    <label>Password (NVR থেকে নিলে NVR-এর password)</label>
+    <input id="cam_pass" type="password" placeholder="পাসওয়ার্ড">
     <label>Channel (একটি ক্যামেরা হলে 1; NVR হলে কোন ক্যামেরা নম্বর)</label>
     <input id="cam_channel" type="number" min="1" value="1">
     <button type="button" onclick="buildRtsp()">🔗 RTSP লিংক বানিয়ে বসান</button>
