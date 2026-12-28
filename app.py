@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.6.1
+Face Entry Camera v1.7.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -51,7 +51,8 @@ DEFAULT_CONFIG = {
     "detect_threshold": 0.65,
     "recognize_cosine": 0.40,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
     "unknown_match_cosine": 0.50,  # অচেনা প্রোফাইলে মেলানোর মিল
-    "unknown_sample_seconds": 20,  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
+    "unknown_sample_seconds": 20,
+    "unknown_entry_cooldown_seconds": 60,  # অচেনা এন্ট্রির মাঝে কমপক্ষে এই বিরতি  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
     "admin_password_hash": "",     # প্রথম চালুতে admin123 বসে
     "secret_key": "",
@@ -422,13 +423,17 @@ def assign_unknown(crop_gray, save_sample=True):
                 stored = np.array(json.loads(p["embedding"]), dtype=np.float64)
             except Exception:
                 continue
-            score = float(np.dot(embedding, stored))
+            mean_score = float(np.dot(embedding, stored))
+            sample_max = mean_score
             try:
-                for sample in json.loads(p["sample_embeddings"] or "[]"):
-                    score = max(score, float(np.dot(
-                        embedding, np.array(sample, dtype=np.float64))))
+                samples = [np.array(s, dtype=np.float64) for s in
+                           json.loads(p["sample_embeddings"] or "[]")]
+                samples = [s for s in samples if s.shape == embedding.shape]
+                if samples:
+                    sample_max = float(np.max(np.array(samples) @ embedding))
             except Exception:
                 pass
+            score = 0.6 * mean_score + 0.4 * sample_max
             if score > best_score:
                 best_id, best_score = p["id"], score
         if best_id is not None and best_score >= threshold:
@@ -458,6 +463,9 @@ def assign_unknown(crop_gray, save_sample=True):
             conn.commit()
             conn.close()
             return best_id
+        if min(crop_gray.shape[:2]) < 40:
+            conn.close()
+            return None
         cur = conn.execute(
             "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
             " embedding, cover, sample_embeddings) VALUES(?,?,0,?,'',?)",
@@ -631,10 +639,17 @@ class Camera:
             # পরপর ৩ ফ্রেমে দেখা + cooldown পার হলেই এন্ট্রি
             if self._seen_streak[key] >= 3 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
-                if pid is not None or CONFIG["log_unknown"]:
+                unknown_gap = float(CONFIG.get(
+                    "unknown_entry_cooldown_seconds", 60))
+                if pid is None and now - getattr(
+                        self, "_last_unknown_entry", 0) < unknown_gap:
+                    pass  # অচেনা এন্ট্রির ভিড় ঠেকাতে বিরতি
+                elif pid is not None or CONFIG["log_unknown"]:
                     log_entry(pid, name, frame, distance,
                               self.cam_id, self.name)
                     self._last_entry[key] = now
+                    if pid is None:
+                        self._last_unknown_entry = now
         for key in list(self._seen_streak):
             if key not in seen_now:
                 del self._seen_streak[key]
@@ -1311,6 +1326,10 @@ def recompute_unknown(uid):
     ছবি না থাকলে প্রোফাইল মুছে False ফেরত দেয়।"""
     folder = os.path.join(UNKNOWN_DIR, str(uid))
     files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    if len(files) > 60:
+        for fn in files[:-60]:
+            os.remove(os.path.join(folder, fn))
+        files = files[-60:]
     conn = get_db()
     if not files:
         conn.execute("DELETE FROM unknown_profiles WHERE id=?", (uid,))
@@ -1333,7 +1352,9 @@ def recompute_unknown(uid):
             "UPDATE unknown_profiles SET embedding=?, sample_count=?, cover=?,"
             " sample_embeddings=? WHERE id=?",
             (embedding, len(files), files[0],
-             json.dumps([f.tolist() for f in feats]), uid))
+             json.dumps([feats[i].tolist() for i in
+                         np.linspace(0, len(feats) - 1,
+                                     min(30, len(feats))).astype(int)]), uid))
     else:
         conn.execute(
             "UPDATE unknown_profiles SET sample_count=?, cover=? WHERE id=?",
@@ -1387,16 +1408,27 @@ def auto_merge_unknowns():
             ).fetchall()
             conn.close()
             matrices = {}
+            means = {}
             for p in profiles:
                 vectors = [v for v in _profile_vectors(p) if v.shape == (128,)]
                 matrices[p["id"]] = (np.array(vectors) if vectors
                                      else np.zeros((0, 128)))
+                try:
+                    means[p["id"]] = np.array(json.loads(p["embedding"]),
+                                              dtype=np.float64)
+                except Exception:
+                    means[p["id"]] = None
             pair = None
             for i in range(len(profiles)):
                 for j in range(i + 1, len(profiles)):
                     a = matrices[profiles[i]["id"]]
                     b = matrices[profiles[j]["id"]]
-                    score = float(np.max(a @ b.T)) if a.size and b.size else -1.0
+                    ma, mb = means[profiles[i]["id"]], means[profiles[j]["id"]]
+                    if not (a.size and b.size and ma is not None
+                            and mb is not None and ma.shape == mb.shape):
+                        continue
+                    best_pair = float(np.max(a @ b.T))
+                    score = 0.6 * float(np.dot(ma, mb)) + 0.4 * best_pair
                     if score >= threshold:
                         pair = (profiles[i], profiles[j])  # বড়টাতে ছোটটা যাবে
                         break
@@ -1496,6 +1528,9 @@ def unknown_profiles():
               ➕ টিক দেওয়া ছবি (টিক না দিলে সব) আগের প্রোফাইলে যোগ করুন</button>
           </div>
         </form>
+        <form method="post" action="/unknown/{pid}/recluster"
+              style="margin-top:8px;display:inline-block">
+          <button>🔀 মিক্স ছবি মানুষ অনুযায়ী আবার ভাগ করুন</button></form>
         <form method="post" action="/unknown/{pid}/delete"
               onsubmit="return confirm('এই অচেনা প্রোফাইল ও সব ছবি মুছে ফেলবেন?')"
               style="margin-top:8px">
@@ -1673,6 +1708,63 @@ def merge_unknown(uid):
     else:
         train_recognizer()
     flash("{}টি ছবি '{}' প্রোফাইলে যোগ হয়েছে".format(moved, label))
+    return redirect(url_for("unknown_profiles"))
+
+
+
+@app.route("/unknown/<int:uid>/recluster", methods=["POST"])
+@login_required
+def recluster_unknown(uid):
+    """এক প্রোফাইলে মিক্স হয়ে যাওয়া ছবিগুলো মানুষ অনুযায়ী আবার ভাগ করে।"""
+    folder = os.path.join(UNKNOWN_DIR, str(uid))
+    files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    if len(files) < 2:
+        flash("ভাগ করার মতো ছবি নেই")
+        return redirect(url_for("unknown_profiles"))
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    clusters = []  # [mean_vector, [filenames]]
+    for fn in files:
+        img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
+        feat = face_embedding(img) if img is not None else None
+        if feat is None:
+            continue
+        best, best_score = None, -1.0
+        for cluster in clusters:
+            score = float(np.dot(feat, cluster[0]))
+            if score > best_score:
+                best, best_score = cluster, score
+        if best is not None and best_score >= threshold:
+            best[1].append(fn)
+            merged = best[0] * min(len(best[1]), 5) + feat
+            best[0] = merged / np.linalg.norm(merged)
+        else:
+            clusters.append([feat, [fn]])
+    clusters = [c for c in clusters if len(c[1]) >= 2]
+    if len(clusters) < 2:
+        flash("ছবিগুলো একই ব্যক্তির বলেই মনে হচ্ছে, ভাগ করা হয়নি")
+        return redirect(url_for("unknown_profiles"))
+    clusters.sort(key=lambda c: len(c[1]), reverse=True)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    created = 0
+    for _mean, members in clusters[1:]:
+        conn = get_db()
+        cur = conn.execute(
+            "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
+            " embedding, cover, sample_embeddings) VALUES(?,?,0,'[]','','[]')",
+            (now, now))
+        new_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+        dst_folder = os.path.join(UNKNOWN_DIR, str(new_id))
+        os.makedirs(dst_folder, exist_ok=True)
+        for fn in members:
+            src = os.path.join(folder, fn)
+            if os.path.exists(src):
+                os.replace(src, os.path.join(dst_folder, fn))
+        recompute_unknown(new_id)
+        created += 1
+    recompute_unknown(uid)
+    flash("ছবিগুলো ভাগ করে আরও {}টি প্রোফাইল বানানো হয়েছে".format(created))
     return redirect(url_for("unknown_profiles"))
 
 
