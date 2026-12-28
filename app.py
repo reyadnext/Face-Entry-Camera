@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.4.0
+Face Entry Camera v1.5.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -129,6 +129,10 @@ def init_db():
         );
     """)
     # পুরনো ডেটাবেসে নতুন কলাম যোগ (v1.1 মাইগ্রেশন)
+    ucols = [r[1] for r in conn.execute("PRAGMA table_info(unknown_profiles)")]
+    if ucols and "sample_embeddings" not in ucols:
+        conn.execute("ALTER TABLE unknown_profiles"
+                     " ADD COLUMN sample_embeddings TEXT DEFAULT '[]'")
     pcols = [r[1] for r in conn.execute("PRAGMA table_info(persons)")]
     if "user_id" not in pcols:
         conn.execute("ALTER TABLE persons ADD COLUMN user_id TEXT DEFAULT ''")
@@ -419,6 +423,12 @@ def assign_unknown(crop_gray, save_sample=True):
             except Exception:
                 continue
             score = float(np.dot(embedding, stored))
+            try:
+                for sample in json.loads(p["sample_embeddings"] or "[]"):
+                    score = max(score, float(np.dot(
+                        embedding, np.array(sample, dtype=np.float64))))
+            except Exception:
+                pass
             if score > best_score:
                 best_id, best_score = p["id"], score
         if best_id is not None and best_score >= threshold:
@@ -429,21 +439,28 @@ def assign_unknown(crop_gray, save_sample=True):
             merged = stored * min(count, 5) + embedding
             merged = merged / np.linalg.norm(merged)
             cover = row["cover"]
+            try:
+                samples = json.loads(row["sample_embeddings"] or "[]")
+            except Exception:
+                samples = []
             if save_sample and count < 30:
                 fname = _save_unknown_sample(best_id, crop_gray)
                 cover = cover or fname
                 count += 1
+                samples = (samples + [embedding.tolist()])[-30:]
             conn.execute(
                 "UPDATE unknown_profiles SET embedding=?, sample_count=?,"
-                " last_seen=?, cover=? WHERE id=?",
-                (json.dumps(merged.tolist()), count, now, cover, best_id))
+                " last_seen=?, cover=?, sample_embeddings=? WHERE id=?",
+                (json.dumps(merged.tolist()), count, now, cover,
+                 json.dumps(samples), best_id))
             conn.commit()
             conn.close()
             return best_id
         cur = conn.execute(
             "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
-            " embedding, cover) VALUES(?,?,0,?,'')",
-            (now, now, json.dumps(embedding.tolist())))
+            " embedding, cover, sample_embeddings) VALUES(?,?,0,?,'',?)",
+            (now, now, json.dumps(embedding.tolist()),
+             json.dumps([embedding.tolist()])))
         profile_id = cur.lastrowid
         fname = _save_unknown_sample(profile_id, crop_gray)
         conn.execute(
@@ -931,6 +948,24 @@ def persons():
     rows = ""
     for p in people:
         cnt = sample_count(p["id"])
+        pdir = os.path.join(FACES_DIR, str(p["id"]))
+        pfiles = sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []
+        photos = "".join(
+            '<label style="display:inline-block;text-align:center;margin:2px">'
+            '<img class="thumb" style="width:72px;display:block" '
+            'src="/person-photo/{0}/{1}">'
+            '<input type="checkbox" name="selected" value="{1}" '
+            'style="width:auto;margin:4px 0 0"></label>'.format(p["id"], f)
+            for f in pfiles)
+        photo_block = (
+            '<details style="margin-top:8px"><summary style="cursor:pointer">'
+            '🖼️ ছবি দেখুন / ভুল ছবি বাদ দিন</summary>'
+            '<form method="post" action="/persons/{}/delete-samples">'
+            '<div>{}</div>'
+            '<button class="danger" style="margin-top:6px" '
+            "onclick=\"return confirm('টিক দেওয়া ছবিগুলো বাদ দেবেন?')\">"
+            '🗑️ টিক দেওয়া ভুল ছবি বাদ দিন</button></form></details>'
+            .format(p["id"], photos)) if pfiles else ""
         badge = ('<span class="ok">{}টি ছবি ✓</span>'.format(cnt) if cnt >= 10
                  else '<span class="bad">{}টি ছবি (কমপক্ষে ১০টি দরকার)</span>'.format(cnt))
         rows += """<tr><td><b>{name}</b> <span class="muted">ID: {uid}</span><br>
@@ -938,7 +973,8 @@ def persons():
         <form class="inline" method="post" action="/persons/{pid}/userid"
               style="display:flex;gap:6px;margin-top:6px">
           <input name="user_id" value="{uid}" placeholder="ID বসান"
-                 style="margin:0;width:110px"><button>ID সেভ</button></form></td>
+                 style="margin:0;width:110px"><button>ID সেভ</button></form>
+        {photo_block}</td>
         <td>{badge}</td>
         <td><form class="inline" method="post" action="/persons/{pid}/upload"
               enctype="multipart/form-data">
@@ -949,6 +985,7 @@ def persons():
             <button class="danger">মুছুন</button></form></td></tr>""".format(
             name=html.escape(p["name"]), note=html.escape(p["note"] or ""),
             uid=html.escape(p["user_id"] or "-", quote=True),
+            photo_block=photo_block,
             badge=badge, pid=p["id"])
     body = """
     <div class="card"><h3>➕ নতুন ব্যক্তি যোগ করুন</h3>
@@ -975,6 +1012,32 @@ def set_user_id(pid):
     conn.commit()
     conn.close()
     flash("ID সেভ হয়েছে")
+    return redirect(url_for("persons"))
+
+
+@app.route("/person-photo/<int:pid>/<path:filename>")
+@login_required
+def person_photo(pid, filename):
+    return send_from_directory(os.path.join(FACES_DIR, str(pid)),
+                               os.path.basename(filename))
+
+
+@app.route("/persons/<int:pid>/delete-samples", methods=["POST"])
+@login_required
+def delete_samples(pid):
+    selected = [os.path.basename(f) for f in request.form.getlist("selected")]
+    if not selected:
+        flash("আগে ভুল ছবিগুলোতে টিক দিন")
+        return redirect(url_for("persons"))
+    folder = os.path.join(FACES_DIR, str(pid))
+    removed = 0
+    for fn in selected:
+        path = os.path.join(folder, fn)
+        if os.path.exists(path):
+            os.remove(path)
+            removed += 1
+    train_recognizer()
+    flash("{}টি ভুল ছবি বাদ দেওয়া হয়েছে".format(removed))
     return redirect(url_for("persons"))
 
 
@@ -1265,8 +1328,10 @@ def recompute_unknown(uid):
         mean = np.mean(feats, axis=0)
         embedding = json.dumps((mean / np.linalg.norm(mean)).tolist())
         conn.execute(
-            "UPDATE unknown_profiles SET embedding=?, sample_count=?, cover=?"
-            " WHERE id=?", (embedding, len(files), files[0], uid))
+            "UPDATE unknown_profiles SET embedding=?, sample_count=?, cover=?,"
+            " sample_embeddings=? WHERE id=?",
+            (embedding, len(files), files[0],
+             json.dumps([f.tolist() for f in feats]), uid))
     else:
         conn.execute(
             "UPDATE unknown_profiles SET sample_count=?, cover=? WHERE id=?",
@@ -1282,6 +1347,7 @@ def unknown_profiles():
     conn = get_db()
     profiles = conn.execute(
         "SELECT * FROM unknown_profiles ORDER BY last_seen DESC").fetchall()
+    people = conn.execute("SELECT * FROM persons ORDER BY name").fetchall()
     conn.close()
     cards = ""
     for p in profiles:
@@ -1294,6 +1360,14 @@ def unknown_profiles():
             '<input type="checkbox" name="selected" value="{1}" '
             'style="width:auto;margin:4px 0 0"></label>'.format(p["id"], f)
             for f in files)
+        merge_options = "".join(
+            '<option value="u:{}">অচেনা #{}</option>'.format(o["id"], o["id"])
+            for o in profiles if o["id"] != p["id"])
+        merge_options += "".join(
+            '<option value="p:{}">{} (ID: {})</option>'.format(
+                person["id"], html.escape(person["name"]),
+                html.escape(person["user_id"] or "-"))
+            for person in people)
         cards += """<div class="card">
         <h3 style="margin:4px 0">👤 অচেনা #{pid}
           <span class="muted" style="font-size:14px">— {count}টি ছবি ·
@@ -1314,6 +1388,12 @@ def unknown_profiles():
               onclick="return confirm('টিক দেওয়া ছবিগুলো মুছে ফেলবেন?')">
               🗑️ টিক দেওয়া ছবি মুছুন</button>
           </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <select name="merge_target" style="margin:0;flex:1;min-width:180px">
+              {merge_options}</select>
+            <button formaction="/unknown/{pid}/merge">
+              ➕ টিক দেওয়া ছবি (টিক না দিলে সব) আগের প্রোফাইলে যোগ করুন</button>
+          </div>
         </form>
         <form method="post" action="/unknown/{pid}/delete"
               onsubmit="return confirm('এই অচেনা প্রোফাইল ও সব ছবি মুছে ফেলবেন?')"
@@ -1322,7 +1402,9 @@ def unknown_profiles():
         </div>""".format(
             pid=p["id"], count=p["sample_count"],
             created=html.escape(p["created_at"]),
-            last=html.escape(p["last_seen"]), thumbs=thumbs)
+            last=html.escape(p["last_seen"]), thumbs=thumbs,
+            merge_options=merge_options or
+            '<option value="">যোগ করার মতো প্রোফাইল নেই</option>')
     body = """
     <div class="card"><h3>👤 অচেনা প্রোফাইল</h3>
     <p class="muted">ক্যামেরায় অচেনা মুখ এলেই সফটওয়্যার নিজে নিজে ছবি জমিয়ে
@@ -1431,6 +1513,64 @@ def name_unknown(uid):
               name, " (ID: {})".format(user_id) if user_id else "",
               len(use_files)))
     return redirect(url_for("persons"))
+
+
+
+@app.route("/unknown/<int:uid>/merge", methods=["POST"])
+@login_required
+def merge_unknown(uid):
+    """টিক দেওয়া ছবি (টিক না দিলে সব) আগের অচেনা/নাম দেওয়া প্রোফাইলে যোগ করে।"""
+    target = request.form.get("merge_target", "")
+    selected = [os.path.basename(f) for f in request.form.getlist("selected")]
+    src_folder = os.path.join(UNKNOWN_DIR, str(uid))
+    all_files = sorted(os.listdir(src_folder)) if os.path.isdir(src_folder) else []
+    use_files = [f for f in selected if f in all_files] or all_files
+    if not use_files or ":" not in target:
+        flash("যোগ করার প্রোফাইল বাছুন")
+        return redirect(url_for("unknown_profiles"))
+    kind, _, target_id = target.partition(":")
+    target_id = int(target_id) if target_id.isdigit() else None
+    if target_id is None or (kind == "u" and target_id == uid):
+        flash("যোগ করার প্রোফাইল বাছুন")
+        return redirect(url_for("unknown_profiles"))
+    if kind == "u":
+        dst_folder = os.path.join(UNKNOWN_DIR, str(target_id))
+        label = "অচেনা #{}".format(target_id)
+    else:
+        dst_folder = os.path.join(FACES_DIR, str(target_id))
+        conn = get_db()
+        person = conn.execute("SELECT name FROM persons WHERE id=?",
+                              (target_id,)).fetchone()
+        conn.close()
+        label = person["name"] if person else "প্রোফাইল"
+    os.makedirs(dst_folder, exist_ok=True)
+    moved = 0
+    for fn in use_files:
+        dst = os.path.join(dst_folder, fn)
+        if os.path.exists(dst):
+            dst = os.path.join(dst_folder, "{}_{}".format(uid, fn))
+        os.replace(os.path.join(src_folder, fn), dst)
+        moved += 1
+    if len(use_files) == len(all_files):
+        conn = get_db()
+        if kind == "u":
+            conn.execute(
+                "UPDATE entries SET name_snapshot=? WHERE name_snapshot=?",
+                (label, "অচেনা #{}".format(uid)))
+        else:
+            conn.execute(
+                "UPDATE entries SET person_id=?, name_snapshot=?"
+                " WHERE name_snapshot=?",
+                (target_id, label, "অচেনা #{}".format(uid)))
+        conn.commit()
+        conn.close()
+    recompute_unknown(uid)
+    if kind == "u":
+        recompute_unknown(target_id)
+    else:
+        train_recognizer()
+    flash("{}টি ছবি '{}' প্রোফাইলে যোগ হয়েছে".format(moved, label))
+    return redirect(url_for("unknown_profiles"))
 
 
 @app.route("/unknown/<int:uid>/delete", methods=["POST"])
