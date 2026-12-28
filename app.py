@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.2.0
+Face Entry Camera v1.3.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -32,12 +32,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 FACES_DIR = os.path.join(DATA_DIR, "faces")
 SNAP_DIR = os.path.join(DATA_DIR, "snapshots")
+UNKNOWN_DIR = os.path.join(DATA_DIR, "unknown")
 DB_PATH = os.path.join(DATA_DIR, "face_entry.db")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 FACE_SIZE = 200
 
 os.makedirs(FACES_DIR, exist_ok=True)
 os.makedirs(SNAP_DIR, exist_ok=True)
+os.makedirs(UNKNOWN_DIR, exist_ok=True)
 # RTSP স্ট্রিম TCP দিয়ে নিলে ছবি ভাঙে কম
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
@@ -46,7 +48,10 @@ DEFAULT_CONFIG = {
     "camera_source": "0",          # "0" = ওয়েবক্যাম, অথবা rtsp://user:pass@192.168.1.10:554/...
     "cooldown_minutes": 5,         # একই ব্যক্তির আবার এন্ট্রি হতে এত মিনিট অপেক্ষা
     "threshold": 75,
-    "detect_threshold": 0.65,  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
+    "detect_threshold": 0.65,
+    "recognize_cosine": 0.40,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
+    "unknown_match_cosine": 0.45,  # অচেনা প্রোফাইলে মেলানোর মিল
+    "unknown_sample_seconds": 20,  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
     "admin_password_hash": "",     # প্রথম চালুতে admin123 বসে
     "secret_key": "",
@@ -107,6 +112,14 @@ def init_db():
             camera_name TEXT DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_entries_time ON entries(entry_time);
+        CREATE TABLE IF NOT EXISTS unknown_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            sample_count INTEGER DEFAULT 0,
+            embedding TEXT NOT NULL,
+            cover TEXT DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS cameras (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
@@ -248,6 +261,19 @@ def train_recognizer():
                     continue
                 images.append(cv2.resize(img, (FACE_SIZE, FACE_SIZE)))
                 labels.append(int(pid))
+    # SFace embedding (থাকলে চেনা আরও নির্ভরযোগ্য)
+    global _person_embeddings
+    embeddings = {}
+    by_person = {}
+    for img, label in zip(images, labels):
+        by_person.setdefault(label, []).append(img)
+    for pid, imgs in by_person.items():
+        feats = [face_embedding(i) for i in imgs[:30]]
+        feats = [f for f in feats if f is not None]
+        if feats:
+            mean = np.mean(feats, axis=0)
+            embeddings[pid] = mean / np.linalg.norm(mean)
+    _person_embeddings = embeddings
     with _recognizer_lock:
         if images:
             rec = cv2.face.LBPHFaceRecognizer_create()
@@ -262,6 +288,18 @@ def train_recognizer():
 
 def recognize(face_gray):
     """(person_id বা None, distance) ফেরত দেয়। distance কম = ভালো মিল।"""
+    if _person_embeddings:
+        embedding = face_embedding(face_gray)
+        if embedding is not None:
+            best_id, best_score = None, -1.0
+            for pid, stored in _person_embeddings.items():
+                score = float(np.dot(embedding, stored))
+                if score > best_score:
+                    best_id, best_score = pid, score
+            distance = (1.0 - best_score) * 100
+            if best_score >= float(CONFIG.get("recognize_cosine", 0.40)):
+                return int(best_id), float(distance)
+            return None, float(distance)
     with _recognizer_lock:
         rec = _recognizer
     if rec is None:
@@ -291,6 +329,138 @@ def log_entry(person_id, name, frame, distance, camera_id=None, camera_name=""):
     return ts
 
 
+# ---------------------------------------------------------------- unknown profiles
+# অচেনা মুখের ছবি জমিয়ে একই মানুষকে এক প্রোফাইলে গোছানো হয় (SFace embedding
+# মিলিয়ে)। পরে নাম দিলে প্রোফাইলটা নিবন্ধিত ব্যক্তি হয়ে যায়।
+SFACE_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+             "main/models/face_recognition_sface/"
+             "face_recognition_sface_2021dec.onnx")
+SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+SFACE_PATH = os.path.join(DATA_DIR, "models", "face_recognition_sface.onnx")
+_sface_local = threading.local()
+_sface_next_try = [0.0]
+_unknown_lock = threading.Lock()
+_person_embeddings = {}
+
+
+def _ensure_sface_model():
+    if os.path.exists(SFACE_PATH):
+        return True
+    if time.time() < _sface_next_try[0]:
+        return False
+    with _yunet_lock:
+        if os.path.exists(SFACE_PATH):
+            return True
+        try:
+            os.makedirs(os.path.dirname(SFACE_PATH), exist_ok=True)
+            tmp = SFACE_PATH + ".tmp"
+            print("SFace model downloading (38MB, first time only)...")
+            urllib.request.urlretrieve(SFACE_URL, tmp)
+            digest = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
+            if digest != SFACE_SHA256:
+                os.remove(tmp)
+                raise ValueError("model checksum mismatch")
+            os.replace(tmp, SFACE_PATH)
+            print("SFace face model downloaded")
+            return True
+        except Exception as exc:
+            print("SFace download failed:", exc)
+            _sface_next_try[0] = time.time() + 120
+            return False
+
+
+def face_embedding(crop):
+    """মুখের crop থেকে 128-মাত্রার embedding (normalized) বা None।"""
+    if crop is None or not _ensure_sface_model():
+        return None
+    try:
+        recognizer = getattr(_sface_local, "recognizer", None)
+        if recognizer is None:
+            recognizer = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
+            _sface_local.recognizer = recognizer
+        color = crop if len(crop.shape) == 3 else cv2.cvtColor(
+            crop, cv2.COLOR_GRAY2BGR)
+        face = cv2.resize(color, (112, 112))
+        feature = recognizer.feature(face).flatten().astype(np.float64)
+        norm = np.linalg.norm(feature)
+        return feature / norm if norm else None
+    except Exception:
+        return None
+
+
+def _save_unknown_sample(profile_id, crop_gray):
+    folder = os.path.join(UNKNOWN_DIR, str(profile_id))
+    os.makedirs(folder, exist_ok=True)
+    fname = "{}_{}.jpg".format(int(time.time() * 1000), secrets.token_hex(2))
+    img = cv2.GaussianBlur(
+        cv2.resize(crop_gray, (FACE_SIZE, FACE_SIZE)), (3, 3), 0)
+    cv2.imwrite(os.path.join(folder, fname), img)
+    return fname
+
+
+def assign_unknown(crop_gray, save_sample=True):
+    """অচেনা মুখকে আগের প্রোফাইলে মেলায়, না মিললে নতুন প্রোফাইল বানায়।
+    profile_id বা None (মডেল না থাকলে) ফেরত দেয়।"""
+    embedding = face_embedding(crop_gray)
+    if embedding is None:
+        return None
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.45))
+    with _unknown_lock:
+        conn = get_db()
+        profiles = conn.execute("SELECT * FROM unknown_profiles").fetchall()
+        best_id, best_score = None, -1.0
+        for p in profiles:
+            try:
+                stored = np.array(json.loads(p["embedding"]), dtype=np.float64)
+            except Exception:
+                continue
+            score = float(np.dot(embedding, stored))
+            if score > best_score:
+                best_id, best_score = p["id"], score
+        if best_id is not None and best_score >= threshold:
+            row = conn.execute("SELECT * FROM unknown_profiles WHERE id=?",
+                               (best_id,)).fetchone()
+            count = row["sample_count"]
+            stored = np.array(json.loads(row["embedding"]), dtype=np.float64)
+            merged = stored * min(count, 10) + embedding
+            merged = merged / np.linalg.norm(merged)
+            cover = row["cover"]
+            if save_sample and count < 30:
+                fname = _save_unknown_sample(best_id, crop_gray)
+                cover = cover or fname
+                count += 1
+            conn.execute(
+                "UPDATE unknown_profiles SET embedding=?, sample_count=?,"
+                " last_seen=?, cover=? WHERE id=?",
+                (json.dumps(merged.tolist()), count, now, cover, best_id))
+            conn.commit()
+            conn.close()
+            return best_id
+        cur = conn.execute(
+            "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
+            " embedding, cover) VALUES(?,?,0,?,'')",
+            (now, now, json.dumps(embedding.tolist())))
+        profile_id = cur.lastrowid
+        fname = _save_unknown_sample(profile_id, crop_gray)
+        conn.execute(
+            "UPDATE unknown_profiles SET sample_count=1, cover=? WHERE id=?",
+            (fname, profile_id))
+        conn.commit()
+        conn.close()
+        return profile_id
+
+
+def unknown_profile_count():
+    try:
+        conn = get_db()
+        n = conn.execute("SELECT COUNT(*) c FROM unknown_profiles").fetchone()["c"]
+        conn.close()
+        return n
+    except Exception:
+        return 0
+
+
 # ---------------------------------------------------------------- camera
 def placeholder_frame(text="Camera not connected"):
     frame = np.zeros((480, 854, 3), dtype=np.uint8)
@@ -318,6 +488,8 @@ class Camera:
         self._thread = None
         self._last_entry = {}      # key -> epoch, cooldown-এর জন্য
         self._seen_streak = {}     # key -> পরপর কত ফ্রেমে দেখা গেছে
+        self._unknown_cache = {}   # bucket -> (profile_id, সময়)
+        self._last_unknown_sample = {}
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -393,18 +565,43 @@ class Camera:
         faces = detect_faces(frame)
         seen_now = set()
         cooldown = float(CONFIG["cooldown_minutes"]) * 60
+        sample_gap = float(CONFIG.get("unknown_sample_seconds", 20))
         now = time.time()
         for (x, y, fw, fh) in faces:
             crop = gray[y:y + fh, x:x + fw]
             pid, distance = recognize(crop)
+            profile_id = None
             if pid is not None and pid in names:
                 key, name, color = pid, names[pid], (0, 200, 0)
             else:
-                pid, key, name, color = None, "unknown", "Unknown", (0, 0, 255)
+                pid, color = None, (0, 0, 255)
+                # অবস্থান অনুযায়ী bucket: একই জায়গার অচেনা মুখ একই ধরা হয়
+                bucket = "u@{},{}".format(x // 80, y // 80)
+                key = bucket
+                seen_now.add(bucket)
+                self._seen_streak[bucket] = self._seen_streak.get(bucket, 0) + 1
+                cached = self._unknown_cache.get(bucket)
+                if cached and now - cached[1] < 2 and \
+                        now - self._last_unknown_sample.get(bucket, 0) < sample_gap:
+                    profile_id = cached[0]
+                elif self._seen_streak.get(bucket, 0) >= 2:
+                    save = now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
+                    profile_id = assign_unknown(crop, save_sample=save)
+                    if save and profile_id:
+                        self._last_unknown_sample[bucket] = now
+                    self._unknown_cache[bucket] = (profile_id, now)
+                name = ("অচেনা #{}".format(profile_id) if profile_id
+                        else "অচেনা (Unknown)")
+                if profile_id:
+                    key = "unknown:{}".format(profile_id)
             seen_now.add(key)
-            self._seen_streak[key] = self._seen_streak.get(key, 0) + 1
+            if not (pid is None and key.startswith("u@")):
+                self._seen_streak[key] = self._seen_streak.get(key, 0) + 1
             cv2.rectangle(frame, (x, y), (x + fw, y + fh), color, 2)
-            label = name if all(ord(c) < 128 for c in name) else "ID {}".format(key)
+            if pid is not None:
+                label = name if all(ord(c) < 128 for c in name) else "ID {}".format(key)
+            else:
+                label = "Unknown #{}".format(profile_id) if profile_id else "Unknown"
             if distance is not None:
                 label += " ({:.0f})".format(distance)
             cv2.putText(frame, label, (x, max(20, y - 8)),
@@ -413,8 +610,8 @@ class Camera:
             if self._seen_streak[key] >= 3 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
                 if pid is not None or CONFIG["log_unknown"]:
-                    log_entry(pid, name if pid else "অচেনা (Unknown)",
-                              frame, distance, self.cam_id, self.name)
+                    log_entry(pid, name, frame, distance,
+                              self.cam_id, self.name)
                     self._last_entry[key] = now
         for key in list(self._seen_streak):
             if key not in seen_now:
@@ -505,10 +702,12 @@ def page(title, body):
         nav = ("<nav><b>📷 Face Entry</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
-               '<a href="/persons">ব্যক্তি যোগ</a><a href="/entries">এন্ট্রি লগ</a>'
+               '<a href="/persons">ব্যক্তি যোগ</a>'
+               '<a href="/unknown">অচেনা প্রোফাইল ({})</a>'
+               '<a href="/entries">এন্ট্রি লগ</a>'
                '<a href="/settings">সেটিংস</a>'
                '<span style="margin-left:auto">{}</span>'
-               '<a href="/logout">লগআউট</a></nav>').format(status)
+               '<a href="/logout">লগআউট</a></nav>').format(unknown_profile_count(), status)
     return ("<!DOCTYPE html><html lang='bn'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
             "<title>{} - Face Entry</title><style>{}</style></head>"
@@ -563,6 +762,7 @@ def dashboard():
             "SELECT COUNT(*) c FROM entries WHERE entry_time LIKE ?",
             (today + "%",)).fetchone()["c"],
         "total": conn.execute("SELECT COUNT(*) c FROM entries").fetchone()["c"],
+        "unknown_profiles": unknown_profile_count(),
         "unknown_today": conn.execute(
             "SELECT COUNT(*) c FROM entries WHERE entry_time LIKE ? AND person_id IS NULL",
             (today + "%",)).fetchone()["c"],
@@ -584,6 +784,8 @@ def dashboard():
       <div class="card"><div class="stat">{today}</div>আজকের এন্ট্রি</div>
       <div class="card"><div class="stat">{unknown_today}</div>আজ অচেনা মুখ</div>
       <div class="card"><div class="stat">{total}</div>মোট এন্ট্রি (সবসময়)</div>
+      <div class="card"><div class="stat">{unknown_profiles}</div>
+        <a href="/unknown" style="color:#e2e8f0">অচেনা প্রোফাইল (নাম দেওয়া বাকি)</a></div>
     </div>
     <div class="card"><h3>সর্বশেষ এন্ট্রি</h3>
     <table><tr><th>নাম</th><th>ক্যামেরা</th><th>সময়</th><th>ছবি</th></tr>{rows}</table>
@@ -1009,6 +1211,123 @@ def delete_camera(cid):
     return redirect(url_for("cameras"))
 
 
+@app.route("/unknown")
+@login_required
+def unknown_profiles():
+    conn = get_db()
+    profiles = conn.execute(
+        "SELECT * FROM unknown_profiles ORDER BY last_seen DESC").fetchall()
+    conn.close()
+    cards = ""
+    for p in profiles:
+        folder = os.path.join(UNKNOWN_DIR, str(p["id"]))
+        files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+        thumbs = "".join(
+            '<img class="thumb" style="width:64px;margin:2px" '
+            'src="/unknown-photo/{}/{}">'.format(p["id"], f)
+            for f in files[-10:])
+        cover = ('<img class="thumb" style="width:120px" '
+                 'src="/unknown-photo/{}/{}">'.format(p["id"], p["cover"])
+                 if p["cover"] else "")
+        cards += """<div class="card">
+        <h3>👤 অচেনা #{pid}</h3>
+        <div style="display:flex;gap:16px;flex-wrap:wrap">
+          <div>{cover}</div>
+          <div style="flex:1;min-width:240px">
+            <p class="muted">জমানো ছবি: <b>{count}টি</b><br>
+            প্রথম দেখা: {created}<br>শেষ দেখা: {last}</p>
+            <div>{thumbs}</div>
+            <form method="post" action="/unknown/{pid}/name"
+                  style="display:flex;gap:8px;margin-top:10px">
+              <input name="name" required placeholder="এই মানুষটার নাম লিখুন"
+                     style="margin:0">
+              <button>✅ নাম দিয়ে প্রোফাইল বানান</button></form>
+            <form method="post" action="/unknown/{pid}/delete"
+                  onsubmit="return confirm('এই অচেনা প্রোফাইল ও ছবিগুলো মুছে ফেলবেন?')"
+                  style="margin-top:8px">
+              <button class="danger">মুছে ফেলুন</button></form>
+          </div></div></div>""".format(
+            pid=p["id"], cover=cover, count=p["sample_count"],
+            created=html.escape(p["created_at"]),
+            last=html.escape(p["last_seen"]), thumbs=thumbs)
+    body = """
+    <div class="card"><h3>👤 অচেনা প্রোফাইল</h3>
+    <p class="muted">ক্যামেরায় অচেনা মুখ এলেই সফটওয়্যার নিজে নিজে ছবি জমিয়ে
+    একই মানুষের ছবিগুলো একটা প্রোফাইলে গুছিয়ে রাখে। ছবি দেখে চিনতে পারলে
+    নাম দিয়ে দিন — তারপর থেকে ওই মানুষ এলে ওই নামেই এন্ট্রি হবে, আগের
+    "অচেনা" এন্ট্রিগুলোও ওই নামে বদলে যাবে।</p></div>
+    {cards}
+    """.format(cards=cards or
+               '<div class="card"><p class="muted">এখনো কোনো অচেনা প্রোফাইল নেই। '
+               'ক্যামেরায় নতুন মুখ এলে এখানে নিজে নিজে তৈরি হবে।</p></div>')
+    return page("অচেনা প্রোফাইল", body)
+
+
+@app.route("/unknown/<int:uid>/name", methods=["POST"])
+@login_required
+def name_unknown(uid):
+    name = request.form.get("name", "").strip()
+    if not name:
+        flash("নাম লিখুন")
+        return redirect(url_for("unknown_profiles"))
+    conn = get_db()
+    profile = conn.execute("SELECT * FROM unknown_profiles WHERE id=?",
+                           (uid,)).fetchone()
+    if profile is None:
+        conn.close()
+        flash("প্রোফাইল পাওয়া যায়নি")
+        return redirect(url_for("unknown_profiles"))
+    cur = conn.execute(
+        "INSERT INTO persons(name, note, created_at) VALUES(?,?,?)",
+        (name, "অচেনা প্রোফাইল #{} থেকে".format(uid),
+         datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    pid = cur.lastrowid
+    conn.execute(
+        "UPDATE entries SET person_id=?, name_snapshot=? WHERE name_snapshot=?",
+        (pid, name, "অচেনা #{}".format(uid)))
+    conn.execute("DELETE FROM unknown_profiles WHERE id=?", (uid,))
+    conn.commit()
+    conn.close()
+    # জমানো ছবিগুলো ব্যক্তির নিবন্ধন ছবি হয়ে যাবে
+    src_folder = os.path.join(UNKNOWN_DIR, str(uid))
+    dst_folder = os.path.join(FACES_DIR, str(pid))
+    os.makedirs(dst_folder, exist_ok=True)
+    moved = 0
+    if os.path.isdir(src_folder):
+        for fn in sorted(os.listdir(src_folder)):
+            os.replace(os.path.join(src_folder, fn),
+                       os.path.join(dst_folder, fn))
+            moved += 1
+        os.rmdir(src_folder)
+    train_recognizer()
+    flash("'{}' প্রোফাইল তৈরি হয়েছে ({}টি ছবি দিয়ে)। এখন থেকে এই নামেই "
+          "এন্ট্রি হবে।".format(name, moved))
+    return redirect(url_for("persons"))
+
+
+@app.route("/unknown/<int:uid>/delete", methods=["POST"])
+@login_required
+def delete_unknown(uid):
+    conn = get_db()
+    conn.execute("DELETE FROM unknown_profiles WHERE id=?", (uid,))
+    conn.commit()
+    conn.close()
+    folder = os.path.join(UNKNOWN_DIR, str(uid))
+    if os.path.isdir(folder):
+        for fn in os.listdir(folder):
+            os.remove(os.path.join(folder, fn))
+        os.rmdir(folder)
+    flash("অচেনা প্রোফাইল মুছে ফেলা হয়েছে")
+    return redirect(url_for("unknown_profiles"))
+
+
+@app.route("/unknown-photo/<int:uid>/<path:filename>")
+@login_required
+def unknown_photo(uid, filename):
+    return send_from_directory(os.path.join(UNKNOWN_DIR, str(uid)),
+                               os.path.basename(filename))
+
+
 @app.route("/settings", methods=["GET", "POST"])
 @login_required
 def settings():
@@ -1020,6 +1339,8 @@ def settings():
         CONFIG["log_unknown"] = bool(request.form.get("log_unknown"))
         CONFIG["detect_threshold"] = min(0.9, max(
             0.4, request.form.get("detect_threshold", type=float) or 0.65))
+        CONFIG["unknown_match_cosine"] = min(0.9, max(
+            0.2, request.form.get("unknown_match_cosine", type=float) or 0.45))
         new_pw = request.form.get("new_password", "").strip()
         if new_pw:
             CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
@@ -1038,6 +1359,8 @@ def settings():
     <input name="threshold" type="number" min="30" max="120" value="{threshold}">
     <label>মুখ ধরার সংবেদনশীলতা (0.4–0.9; কম = দূরের ছোট মুখও ধরে, বেশি = ভুল বাক্স কম)</label>
     <input name="detect_threshold" type="number" step="0.05" min="0.4" max="0.9" value="{detect}">
+    <label>অচেনা প্রোফাইলে ছবি মেলানোর কড়াকড়ি (0.2–0.9; বেশি = একই মানুষের ছবি আলাদা প্রোফাইলে যেতে পারে, কম = দুই মানুষ এক প্রোফাইলে মিশতে পারে)</label>
+    <input name="unknown_match_cosine" type="number" step="0.05" min="0.2" max="0.9" value="{umatch}">
     <label><input type="checkbox" name="log_unknown" style="width:auto" {unknown}>
       অচেনা মুখও এন্ট্রি লগে রাখুন (ছবিসহ)</label>
     <label>নতুন admin password (বদলাতে না চাইলে খালি রাখুন)</label>
@@ -1047,6 +1370,7 @@ def settings():
                cooldown=CONFIG["cooldown_minutes"],
                threshold=CONFIG["threshold"],
                detect=CONFIG.get("detect_threshold", 0.65),
+               umatch=CONFIG.get("unknown_match_cosine", 0.45),
                unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
