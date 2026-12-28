@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.1.0
+Face Entry Camera v1.2.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
 ব্রাউজার: http://localhost:5000   লগইন: admin / admin123 (Settings থেকে বদলানো যায়)
 """
 import csv
+import hashlib
 import html
 import io
 import json
@@ -16,6 +17,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.request
 import webbrowser
 from datetime import datetime, date
 from functools import wraps
@@ -43,7 +45,8 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 DEFAULT_CONFIG = {
     "camera_source": "0",          # "0" = ওয়েবক্যাম, অথবা rtsp://user:pass@192.168.1.10:554/...
     "cooldown_minutes": 5,         # একই ব্যক্তির আবার এন্ট্রি হতে এত মিনিট অপেক্ষা
-    "threshold": 75,               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
+    "threshold": 75,
+    "detect_threshold": 0.65,  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
     "admin_password_hash": "",     # প্রথম চালুতে admin123 বসে
     "secret_key": "",
@@ -157,9 +160,75 @@ _recognizer_lock = threading.Lock()
 _trained_person_ids = set()
 
 
-def detect_faces(gray):
-    return CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
-                                    minSize=(60, 60))
+# YuNet: ছোট/দূরের মুখও ধরে, ভুল বাক্স কম। মডেল প্রথমবার অটো-ডাউনলোড হয়
+# (232KB, sha256 যাচাইসহ); ইন্টারনেট না থাকলে Haar দিয়ে চলবে।
+YUNET_URL = ("https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+             "main/models/face_detection_yunet/"
+             "face_detection_yunet_2023mar.onnx")
+YUNET_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+YUNET_PATH = os.path.join(DATA_DIR, "models", "face_detection_yunet.onnx")
+_yunet_local = threading.local()
+_yunet_next_try = [0.0]
+_yunet_lock = threading.Lock()
+
+
+def _ensure_yunet_model():
+    if os.path.exists(YUNET_PATH):
+        return True
+    if time.time() < _yunet_next_try[0]:
+        return False
+    with _yunet_lock:
+        if os.path.exists(YUNET_PATH):
+            return True
+        try:
+            os.makedirs(os.path.dirname(YUNET_PATH), exist_ok=True)
+            tmp = YUNET_PATH + ".tmp"
+            urllib.request.urlretrieve(YUNET_URL, tmp)
+            digest = hashlib.sha256(open(tmp, "rb").read()).hexdigest()
+            if digest != YUNET_SHA256:
+                os.remove(tmp)
+                raise ValueError("model checksum mismatch")
+            os.replace(tmp, YUNET_PATH)
+            print("YuNet face model downloaded")
+            return True
+        except Exception as exc:
+            print("YuNet download failed, using Haar:", exc)
+            _yunet_next_try[0] = time.time() + 60
+            return False
+
+
+def detect_faces(img):
+    """রঙিন বা গ্রে ছবি থেকে [(x, y, w, h), ...] মুখের বাক্স ফেরত দেয়।"""
+    if img is None:
+        return []
+    color = img if len(img.shape) == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    h, w = color.shape[:2]
+    if _ensure_yunet_model():
+        try:
+            detector = getattr(_yunet_local, "detector", None)
+            if detector is None:
+                detector = cv2.FaceDetectorYN.create(
+                    YUNET_PATH, "", (320, 320), 0.65, 0.3, 5000)
+                _yunet_local.detector = detector
+            detector.setInputSize((w, h))
+            detector.setScoreThreshold(
+                float(CONFIG.get("detect_threshold", 0.65)))
+            _, faces = detector.detect(color)
+            boxes = []
+            if faces is not None:
+                for f in faces:
+                    x, y, fw, fh = (int(f[0]), int(f[1]), int(f[2]), int(f[3]))
+                    x, y = max(0, x), max(0, y)
+                    fw, fh = min(fw, w - x), min(fh, h - y)
+                    if fw >= 20 and fh >= 20:
+                        boxes.append((x, y, fw, fh))
+            return boxes
+        except Exception:
+            pass
+    gray = cv2.equalizeHist(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY))
+    return [tuple(int(v) for v in box) for box in
+            CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=6,
+                                     minSize=(40, 40))]
 
 
 def train_recognizer():
@@ -318,10 +387,10 @@ class Camera:
 
     def _process(self, frame, names):
         h, w = frame.shape[:2]
-        if w > 960:
-            frame = cv2.resize(frame, (960, int(h * 960 / w)))
+        if w > 1280:
+            frame = cv2.resize(frame, (1280, int(h * 1280 / w)))
         gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        faces = detect_faces(gray)
+        faces = detect_faces(frame)
         seen_now = set()
         cooldown = float(CONFIG["cooldown_minutes"]) * 60
         now = time.time()
@@ -617,7 +686,7 @@ def capture():
                 frame = None if worker.raw_frame is None else worker.raw_frame.copy()
         if frame is not None:
             gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            faces = detect_faces(gray)
+            faces = detect_faces(frame)
             if len(faces):
                 largest = max(faces, key=lambda f: f[2] * f[3])
                 save_face_sample(pid, gray, largest)
@@ -693,7 +762,7 @@ def upload_photos(pid):
             failed += 1
             continue
         gray = cv2.equalizeHist(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
-        faces = detect_faces(gray)
+        faces = detect_faces(img)
         if not len(faces):
             failed += 1
             continue
@@ -869,7 +938,7 @@ def cameras():
       <label>ক্যামেরার নাম (যেমন: প্রধান দরজা)</label>
       <input name="name" required placeholder="প্রধান দরজা">
       <label>ক্যামেরা সোর্স (RTSP লিংক, অথবা ওয়েবক্যাম হলে 0)</label>
-      <input name="source" required placeholder="rtsp://admin:password@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1">
+      <input name="source" required placeholder="rtsp://admin:password@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0">
       <button>ক্যামেরা যোগ করুন</button></form>
     <script>
     function buildRtsp() {{
@@ -882,10 +951,10 @@ def cameras():
       var url;
       if (brand === 'dahua') {{
         url = 'rtsp://' + user + ':' + pass + '@' + ip +
-              ':554/cam/realmonitor?channel=' + ch + '&subtype=1';
+              ':554/cam/realmonitor?channel=' + ch + '&subtype=0';
       }} else if (brand === 'hikvision') {{
         url = 'rtsp://' + user + ':' + pass + '@' + ip +
-              ':554/Streaming/Channels/' + ch + '02';
+              ':554/Streaming/Channels/' + ch + '01';
       }} else {{
         url = 'rtsp://' + user + ':' + pass + '@' + ip + ':554/stream1';
       }}
@@ -949,6 +1018,8 @@ def settings():
         CONFIG["threshold"] = min(120, max(
             30, request.form.get("threshold", type=float) or 75))
         CONFIG["log_unknown"] = bool(request.form.get("log_unknown"))
+        CONFIG["detect_threshold"] = min(0.9, max(
+            0.4, request.form.get("detect_threshold", type=float) or 0.65))
         new_pw = request.form.get("new_password", "").strip()
         if new_pw:
             CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
@@ -965,6 +1036,8 @@ def settings():
     <input name="cooldown_minutes" type="number" step="0.5" min="0" value="{cooldown}">
     <label>চেনার কড়াকড়ি (30–120; কম = কড়া, ভুল চেনা কম; বেশি = সহজে চেনে)</label>
     <input name="threshold" type="number" min="30" max="120" value="{threshold}">
+    <label>মুখ ধরার সংবেদনশীলতা (0.4–0.9; কম = দূরের ছোট মুখও ধরে, বেশি = ভুল বাক্স কম)</label>
+    <input name="detect_threshold" type="number" step="0.05" min="0.4" max="0.9" value="{detect}">
     <label><input type="checkbox" name="log_unknown" style="width:auto" {unknown}>
       অচেনা মুখও এন্ট্রি লগে রাখুন (ছবিসহ)</label>
     <label>নতুন admin password (বদলাতে না চাইলে খালি রাখুন)</label>
@@ -973,6 +1046,7 @@ def settings():
     """.format(online=online, total=total,
                cooldown=CONFIG["cooldown_minutes"],
                threshold=CONFIG["threshold"],
+               detect=CONFIG.get("detect_threshold", 0.65),
                unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
