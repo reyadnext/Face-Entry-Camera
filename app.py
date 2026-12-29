@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.7.1
+Face Entry Camera v1.8.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -451,10 +451,15 @@ def assign_unknown(crop_gray, save_sample=True):
             except Exception:
                 samples = []
             if save_sample and count < 30:
-                fname = _save_unknown_sample(best_id, crop_gray)
-                cover = cover or fname
-                count += 1
-                samples = (samples + [embedding.tolist()])[-30:]
+                vectors = [np.array(s, dtype=np.float64) for s in samples]
+                vectors = [v for v in vectors if v.shape == embedding.shape]
+                duplicate = bool(vectors) and float(
+                    np.max(np.array(vectors) @ embedding)) >= 0.92
+                if not duplicate:
+                    fname = _save_unknown_sample(best_id, crop_gray)
+                    cover = cover or fname
+                    count += 1
+                    samples = (samples + [embedding.tolist()])[-30:]
             conn.execute(
                 "UPDATE unknown_profiles SET embedding=?, sample_count=?,"
                 " last_seen=?, cover=?, sample_embeddings=? WHERE id=?",
@@ -736,7 +741,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry</b>"
+        nav = ("<nav><b>📷 Face Entry v1.8.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -1493,6 +1498,138 @@ def unknown_auto_merge():
     return redirect(url_for("unknown_profiles"))
 
 
+DUPLICATE_COSINE = 0.92  # এর বেশি মিল = একই ছবি ধরা হয়
+_cleanup_status = {"running": False, "message": ""}
+
+
+def dedupe_unknown_photos(uid):
+    """একই ছবি বারবার থাকলে একটা রেখে বাকিগুলো মুছে দেয়।"""
+    folder = os.path.join(UNKNOWN_DIR, str(uid))
+    files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    kept_vectors = []
+    removed = 0
+    for fn in files:
+        img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
+        feat = face_embedding(img) if img is not None else None
+        if feat is None:
+            continue
+        if kept_vectors and float(np.max(np.array(kept_vectors) @ feat)) \
+                >= DUPLICATE_COSINE:
+            os.remove(os.path.join(folder, fn))
+            removed += 1
+        else:
+            kept_vectors.append(feat)
+    if removed:
+        recompute_unknown(uid)
+    return removed
+
+
+def recluster_profile(uid):
+    """মিক্স ছবি মানুষ অনুযায়ী ভাগ করে; নতুন প্রোফাইলের সংখ্যা ফেরত দেয়।"""
+    folder = os.path.join(UNKNOWN_DIR, str(uid))
+    files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
+    if len(files) < 2:
+        return 0
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    clusters = []
+    for fn in files:
+        img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
+        feat = face_embedding(img) if img is not None else None
+        if feat is None:
+            continue
+        best, best_score = None, -1.0
+        for cluster in clusters:
+            score = float(np.dot(feat, cluster[0]))
+            if score > best_score:
+                best, best_score = cluster, score
+        if best is not None and best_score >= threshold:
+            best[1].append(fn)
+            merged = best[0] * min(len(best[1]), 5) + feat
+            best[0] = merged / np.linalg.norm(merged)
+        else:
+            clusters.append([feat, [fn]])
+    clusters = [c for c in clusters if len(c[1]) >= 2]
+    if len(clusters) < 2:
+        return 0
+    clusters.sort(key=lambda c: len(c[1]), reverse=True)
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    created = 0
+    for _mean, members in clusters[1:]:
+        conn = get_db()
+        cur = conn.execute(
+            "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
+            " embedding, cover, sample_embeddings) VALUES(?,?,0,'[]','','[]')",
+            (now, now))
+        new_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+        dst_folder = os.path.join(UNKNOWN_DIR, str(new_id))
+        os.makedirs(dst_folder, exist_ok=True)
+        for fn in members:
+            src = os.path.join(folder, fn)
+            if os.path.exists(src):
+                os.replace(src, os.path.join(dst_folder, fn))
+        recompute_unknown(new_id)
+        created += 1
+    recompute_unknown(uid)
+    return created
+
+
+def cleanup_unknown_profiles():
+    """ছবি match করে সঠিক প্রোফাইল বানায়: ডুপ্লিকেট মোছা, মিক্স ভাগ,
+    একই ব্যক্তির প্রোফাইল এক করা।"""
+    backfill_unknown_embeddings()
+    conn = get_db()
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM unknown_profiles").fetchall()]
+    conn.close()
+    created = sum(recluster_profile(uid) for uid in ids)
+    merged = auto_merge_unknowns()
+    conn = get_db()
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM unknown_profiles").fetchall()]
+    conn.close()
+    removed = sum(dedupe_unknown_photos(uid) for uid in ids)
+    return {"duplicates_removed": removed, "profiles_created": created,
+            "profiles_merged": merged, "profiles_left": len(ids)}
+
+
+def run_cleanup_in_background():
+    if _cleanup_status["running"]:
+        return False
+    _cleanup_status["running"] = True
+    _cleanup_status["message"] = "ছবি match করে সঠিক প্রোফাইল বানানো হচ্ছে..."
+
+    def work():
+        try:
+            stats = cleanup_unknown_profiles()
+            _cleanup_status["message"] = (
+                "পরিষ্কার শেষ: {}টি ডুপ্লিকেট ছবি মোছা, {}টি নতুন প্রোফাইল, "
+                "{}টি প্রোফাইল এক করা; এখন মোট {}টি অচেনা প্রোফাইল।".format(
+                    stats["duplicates_removed"], stats["profiles_created"],
+                    stats["profiles_merged"], stats["profiles_left"]))
+            print(_cleanup_status["message"], flush=True)
+        except Exception as exc:
+            _cleanup_status["message"] = "পরিষ্কার করা যায়নি: {}".format(exc)
+            print(_cleanup_status["message"], flush=True)
+        finally:
+            _cleanup_status["running"] = False
+
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+@app.route("/unknown/cleanup", methods=["POST"])
+@login_required
+def unknown_cleanup():
+    if run_cleanup_in_background():
+        flash("ছবি match করে সঠিক প্রোফাইল বানানো শুরু হয়েছে — "
+              "কিছুক্ষণ পর পেজটা আবার খুলুন")
+    else:
+        flash("পরিষ্কারের কাজ ইতিমধ্যে চলছে, একটু অপেক্ষা করুন")
+    return redirect(url_for("unknown_profiles"))
+
+
 @app.route("/unknown")
 @login_required
 def unknown_profiles():
@@ -1565,7 +1702,10 @@ def unknown_profiles():
     <p class="muted">ক্যামেরায় অচেনা মুখ এলেই সফটওয়্যার নিজে নিজে ছবি জমিয়ে
     একই মানুষের ছবিগুলো একটা প্রোফাইলে গুছিয়ে রাখে। ছবি দেখে চিনতে পারলে
     নাম ও ID দিয়ে দিন — তারপর থেকে ওই মানুষ এলে ওই নাম/ID-তেই এন্ট্রি হবে।</p>
+    {cleanup_status}
     <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <form method="post" action="/unknown/cleanup">
+      <button>✨ ছবি match করে সঠিক প্রোফাইল বানান (ডুপ্লিকেট ছবি মুছুন)</button></form>
     <form method="post" action="/unknown/auto-merge">
       <button>🔀 একই ব্যক্তির প্রোফাইলগুলো এক করে দিন</button></form>
     <form method="post" action="/unknown/delete-all"
@@ -1573,7 +1713,11 @@ def unknown_profiles():
       <button class="danger">🗑️ সব অচেনা প্রোফাইল একসাথে মুছুন</button></form>
     </div></div>
     {cards}
-    """.format(cards=cards or
+    """.format(
+        cleanup_status=('<p class="ok">{}</p>'.format(
+            html.escape(_cleanup_status["message"]))
+            if _cleanup_status["message"] else ""),
+        cards=cards or
                '<div class="card"><p class="muted">এখনো কোনো অচেনা প্রোফাইল নেই। '
                'ক্যামেরায় নতুন মুখ এলে এখানে নিজে নিজে তৈরি হবে।</p></div>')
     return page("অচেনা প্রোফাইল", body)
@@ -1739,56 +1883,11 @@ def merge_unknown(uid):
 @app.route("/unknown/<int:uid>/recluster", methods=["POST"])
 @login_required
 def recluster_unknown(uid):
-    """এক প্রোফাইলে মিক্স হয়ে যাওয়া ছবিগুলো মানুষ অনুযায়ী আবার ভাগ করে।"""
-    folder = os.path.join(UNKNOWN_DIR, str(uid))
-    files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
-    if len(files) < 2:
-        flash("ভাগ করার মতো ছবি নেই")
-        return redirect(url_for("unknown_profiles"))
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
-    clusters = []  # [mean_vector, [filenames]]
-    for fn in files:
-        img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
-        feat = face_embedding(img) if img is not None else None
-        if feat is None:
-            continue
-        best, best_score = None, -1.0
-        for cluster in clusters:
-            score = float(np.dot(feat, cluster[0]))
-            if score > best_score:
-                best, best_score = cluster, score
-        if best is not None and best_score >= threshold:
-            best[1].append(fn)
-            merged = best[0] * min(len(best[1]), 5) + feat
-            best[0] = merged / np.linalg.norm(merged)
-        else:
-            clusters.append([feat, [fn]])
-    clusters = [c for c in clusters if len(c[1]) >= 2]
-    if len(clusters) < 2:
+    created = recluster_profile(uid)
+    if created:
+        flash("ছবিগুলো ভাগ করে আরও {}টি প্রোফাইল বানানো হয়েছে".format(created))
+    else:
         flash("ছবিগুলো একই ব্যক্তির বলেই মনে হচ্ছে, ভাগ করা হয়নি")
-        return redirect(url_for("unknown_profiles"))
-    clusters.sort(key=lambda c: len(c[1]), reverse=True)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    created = 0
-    for _mean, members in clusters[1:]:
-        conn = get_db()
-        cur = conn.execute(
-            "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
-            " embedding, cover, sample_embeddings) VALUES(?,?,0,'[]','','[]')",
-            (now, now))
-        new_id = cur.lastrowid
-        conn.commit()
-        conn.close()
-        dst_folder = os.path.join(UNKNOWN_DIR, str(new_id))
-        os.makedirs(dst_folder, exist_ok=True)
-        for fn in members:
-            src = os.path.join(folder, fn)
-            if os.path.exists(src):
-                os.replace(src, os.path.join(dst_folder, fn))
-        recompute_unknown(new_id)
-        created += 1
-    recompute_unknown(uid)
-    flash("ছবিগুলো ভাগ করে আরও {}টি প্রোফাইল বানানো হয়েছে".format(created))
     return redirect(url_for("unknown_profiles"))
 
 
@@ -1884,13 +1983,7 @@ init_db()
 train_recognizer()
 
 if __name__ == "__main__":
-    try:
-        backfill_unknown_embeddings()
-        merged = auto_merge_unknowns()
-        if merged:
-            print("একই ব্যক্তির {}টি অচেনা প্রোফাইল এক করা হয়েছে".format(merged))
-    except Exception as exc:
-        print("অচেনা প্রোফাইল মেলানো যায়নি:", exc)
+    run_cleanup_in_background()
     manager.sync()
     if not os.environ.get("FACE_ENTRY_NO_BROWSER"):
         threading.Timer(1.5, lambda: webbrowser.open(
