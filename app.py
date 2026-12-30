@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.0.0
+Face Entry Camera v2.1.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -50,7 +50,7 @@ DEFAULT_CONFIG = {
     "threshold": 75,
     "detect_threshold": 0.65,
     "recognize_cosine": 0.40,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
-    "unknown_match_cosine": 0.50,  # অচেনা প্রোফাইলে মেলানোর মিল
+    "unknown_match_cosine": 0.42,  # অচেনা প্রোফাইলে মেলানোর মিল
     "unknown_sample_seconds": 20,
     "unknown_entry_cooldown_seconds": 60,  # অচেনা এন্ট্রির মাঝে কমপক্ষে এই বিরতি  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
@@ -269,12 +269,12 @@ def detect_faces_detailed(img):
                     x, y = max(0, x), max(0, y)
                     fw, fh = min(fw, w - x), min(fh, h - y)
                     if fw >= 20 and fh >= 20:
-                        boxes.append((x, y, fw, fh, good))
+                        boxes.append((x, y, fw, fh, good, f))
             return boxes
         except Exception:
             pass
     gray = cv2.equalizeHist(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY))
-    return [(int(x), int(y), int(fw), int(fh), fw >= 60)
+    return [(int(x), int(y), int(fw), int(fh), fw >= 60, None)
             for (x, y, fw, fh) in CASCADE.detectMultiScale(
                 gray, scaleFactor=1.1, minNeighbors=6, minSize=(40, 40))]
 
@@ -344,7 +344,9 @@ def recognize(face_gray):
         rec = _recognizer
     if rec is None:
         return None, None
-    face = cv2.GaussianBlur(cv2.resize(face_gray, (FACE_SIZE, FACE_SIZE)), (3, 3), 0)
+    gray = face_gray if len(face_gray.shape) == 2 else cv2.cvtColor(
+        face_gray, cv2.COLOR_BGR2GRAY)
+    face = cv2.GaussianBlur(cv2.resize(gray, (FACE_SIZE, FACE_SIZE)), (3, 3), 0)
     label, distance = rec.predict(face)
     if distance <= float(CONFIG["threshold"]):
         return int(label), float(distance)
@@ -409,15 +411,37 @@ def _ensure_sface_model():
             return False
 
 
-def face_embedding(crop):
-    """মুখের crop থেকে 128-মাত্রার embedding (normalized) বা None।"""
-    if crop is None or not _ensure_sface_model():
+def _sface_recognizer():
+    if not _ensure_sface_model():
+        return None
+    recognizer = getattr(_sface_local, "recognizer", None)
+    if recognizer is None:
+        recognizer = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
+        _sface_local.recognizer = recognizer
+    return recognizer
+
+
+def aligned_face_crop(frame, face_row):
+    """ল্যান্ডমার্ক দিয়ে মুখ সোজা করে 112x112 রঙিন crop দেয় (মেলানো সহজ হয়)।"""
+    if face_row is None:
         return None
     try:
-        recognizer = getattr(_sface_local, "recognizer", None)
+        recognizer = _sface_recognizer()
         if recognizer is None:
-            recognizer = cv2.FaceRecognizerSF.create(SFACE_PATH, "")
-            _sface_local.recognizer = recognizer
+            return None
+        return recognizer.alignCrop(frame, face_row)
+    except Exception:
+        return None
+
+
+def face_embedding(crop):
+    """মুখের crop থেকে 128-মাত্রার embedding (normalized) বা None।"""
+    if crop is None:
+        return None
+    try:
+        recognizer = _sface_recognizer()
+        if recognizer is None:
+            return None
         color = crop if len(crop.shape) == 3 else cv2.cvtColor(
             crop, cv2.COLOR_GRAY2BGR)
         face = cv2.resize(color, (112, 112))
@@ -432,8 +456,7 @@ def _save_unknown_sample(profile_id, crop_gray):
     folder = os.path.join(UNKNOWN_DIR, str(profile_id))
     os.makedirs(folder, exist_ok=True)
     fname = "{}_{}.jpg".format(int(time.time() * 1000), secrets.token_hex(2))
-    img = cv2.GaussianBlur(
-        cv2.resize(crop_gray, (FACE_SIZE, FACE_SIZE)), (3, 3), 0)
+    img = cv2.resize(crop_gray, (FACE_SIZE, FACE_SIZE))
     cv2.imwrite(os.path.join(folder, fname), img)
     return fname
 
@@ -445,7 +468,7 @@ def assign_unknown(crop_gray, save_sample=True):
     if embedding is None:
         return None
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.42))
     with _unknown_lock:
         conn = get_db()
         profiles = conn.execute("SELECT * FROM unknown_profiles").fetchall()
@@ -667,12 +690,14 @@ class Camera:
         cooldown = float(CONFIG["cooldown_minutes"]) * 60
         sample_gap = float(CONFIG.get("unknown_sample_seconds", 20))
         now = time.time()
-        for (x, y, fw, fh, good) in faces:
-            pad_x, pad_y = int(fw * 0.2), int(fh * 0.2)
-            cx1, cy1 = max(0, x - pad_x), max(0, y - pad_y)
-            cx2 = min(gray.shape[1], x + fw + pad_x)
-            cy2 = min(gray.shape[0], y + fh + pad_y)
-            crop = gray[cy1:cy2, cx1:cx2]
+        for (x, y, fw, fh, good, face_row) in faces:
+            crop = aligned_face_crop(frame, face_row)
+            if crop is None:
+                pad_x, pad_y = int(fw * 0.2), int(fh * 0.2)
+                cx1, cy1 = max(0, x - pad_x), max(0, y - pad_y)
+                cx2 = min(frame.shape[1], x + fw + pad_x)
+                cy2 = min(frame.shape[0], y + fh + pad_y)
+                crop = frame[cy1:cy2, cx1:cx2]
             pid, distance = recognize(crop)
             profile_id = None
             if pid is not None and pid in names:
@@ -814,7 +839,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.0.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.1.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -1476,7 +1501,7 @@ def _profile_vectors(row):
 def auto_merge_unknowns():
     """একই ব্যক্তির আলাদা অচেনা প্রোফাইলগুলো এক করে দেয়।
     কয়টা প্রোফাইল মিলিয়ে দেওয়া হলো তা ফেরত দেয়।"""
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.42))
     merged_total = 0
     with _unknown_lock:
         while True:
@@ -1603,7 +1628,7 @@ def recluster_profile(uid):
     files = sorted(os.listdir(folder)) if os.path.isdir(folder) else []
     if len(files) < 2:
         return 0
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.50))
+    threshold = float(CONFIG.get("unknown_match_cosine", 0.42))
     clusters = []
     for fn in files:
         img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
@@ -1680,8 +1705,9 @@ def run_cleanup_in_background():
         try:
             stats = cleanup_unknown_profiles()
             _cleanup_status["message"] = (
-                "পরিষ্কার শেষ: {}টি ডুপ্লিকেট ছবি মোছা, {}টি নতুন প্রোফাইল, "
-                "{}টি প্রোফাইল এক করা; এখন মোট {}টি অচেনা প্রোফাইল।".format(
+                "পরিষ্কার শেষ ({}): {}টি ডুপ্লিকেট ছবি মোছা, {}টি নতুন প্রোফাইল, "
+                "{}টি প্রোফাইল এক করা; তখন মোট {}টি অচেনা প্রোফাইল ছিল।".format(
+                    datetime.now().strftime("%H:%M"),
                     stats["duplicates_removed"], stats["profiles_created"],
                     stats["profiles_merged"], stats["profiles_left"]))
             print(_cleanup_status["message"], flush=True)
@@ -2002,7 +2028,7 @@ def settings():
         CONFIG["detect_threshold"] = min(0.9, max(
             0.4, request.form.get("detect_threshold", type=float) or 0.65))
         CONFIG["unknown_match_cosine"] = min(0.9, max(
-            0.2, request.form.get("unknown_match_cosine", type=float) or 0.50))
+            0.2, request.form.get("unknown_match_cosine", type=float) or 0.42))
         new_pw = request.form.get("new_password", "").strip()
         if new_pw:
             CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
@@ -2032,7 +2058,7 @@ def settings():
                cooldown=CONFIG["cooldown_minutes"],
                threshold=CONFIG["threshold"],
                detect=CONFIG.get("detect_threshold", 0.65),
-               umatch=CONFIG.get("unknown_match_cosine", 0.50),
+               umatch=CONFIG.get("unknown_match_cosine", 0.42),
                unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
