@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.9.0
+Face Entry Camera v2.0.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -218,8 +218,34 @@ def _ensure_yunet_model():
             return False
 
 
-def detect_faces(img):
-    """রঙিন বা গ্রে ছবি থেকে [(x, y, w, h), ...] মুখের বাক্স ফেরত দেয়।"""
+def face_quality(f, frame_w, frame_h):
+    """YuNet ফলাফল থেকে ছবিটা প্রোফাইলের জন্য যথেষ্ট পরিষ্কার কিনা।
+    পাশের আধা-মুখ, মাথার পেছন, কাটা/অতিরিক্ত বড় ছবি বাদ যায়।"""
+    x, y, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
+    score = float(f[14]) if len(f) > 14 else 0.0
+    if score < 0.80 or fw < 50 or fh < 50:
+        return False
+    if fw > 0.45 * frame_w or fh > 0.65 * frame_h:
+        return False
+    if x < 4 or y < 4 or x + fw > frame_w - 4 or y + fh > frame_h - 4:
+        return False
+    if not 0.7 <= fw / max(fh, 1) <= 1.4:
+        return False
+    if len(f) < 14:
+        return False
+    r_eye, l_eye = (float(f[4]), float(f[5])), (float(f[6]), float(f[7]))
+    nose = (float(f[8]), float(f[9]))
+    r_mouth, l_mouth = (float(f[10]), float(f[11])), (float(f[12]), float(f[13]))
+    eye_dist = abs(l_eye[0] - r_eye[0])
+    if not 0.22 <= eye_dist / max(fw, 1) <= 0.65:
+        return False
+    if not (max(r_eye[1], l_eye[1]) < nose[1] < min(r_mouth[1], l_mouth[1])):
+        return False
+    return True
+
+
+def detect_faces_detailed(img):
+    """[(x, y, w, h, good), ...] — good মানে পরিষ্কার সামনের মুখ।"""
     if img is None:
         return []
     color = img if len(img.shape) == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
@@ -239,17 +265,23 @@ def detect_faces(img):
             if faces is not None:
                 for f in faces:
                     x, y, fw, fh = (int(f[0]), int(f[1]), int(f[2]), int(f[3]))
+                    good = face_quality(f, w, h)
                     x, y = max(0, x), max(0, y)
                     fw, fh = min(fw, w - x), min(fh, h - y)
                     if fw >= 20 and fh >= 20:
-                        boxes.append((x, y, fw, fh))
+                        boxes.append((x, y, fw, fh, good))
             return boxes
         except Exception:
             pass
     gray = cv2.equalizeHist(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY))
-    return [tuple(int(v) for v in box) for box in
-            CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=6,
-                                     minSize=(40, 40))]
+    return [(int(x), int(y), int(fw), int(fh), fw >= 60)
+            for (x, y, fw, fh) in CASCADE.detectMultiScale(
+                gray, scaleFactor=1.1, minNeighbors=6, minSize=(40, 40))]
+
+
+def detect_faces(img):
+    """রঙিন বা গ্রে ছবি থেকে [(x, y, w, h), ...] মুখের বাক্স ফেরত দেয়।"""
+    return [box[:4] for box in detect_faces_detailed(img)]
 
 
 def train_recognizer():
@@ -630,13 +662,17 @@ class Camera:
         self._last_detect = now_ts
         self._cached_boxes = []
         gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        faces = detect_faces(frame)
+        faces = detect_faces_detailed(frame)
         seen_now = set()
         cooldown = float(CONFIG["cooldown_minutes"]) * 60
         sample_gap = float(CONFIG.get("unknown_sample_seconds", 20))
         now = time.time()
-        for (x, y, fw, fh) in faces:
-            crop = gray[y:y + fh, x:x + fw]
+        for (x, y, fw, fh, good) in faces:
+            pad_x, pad_y = int(fw * 0.2), int(fh * 0.2)
+            cx1, cy1 = max(0, x - pad_x), max(0, y - pad_y)
+            cx2 = min(gray.shape[1], x + fw + pad_x)
+            cy2 = min(gray.shape[0], y + fh + pad_y)
+            crop = gray[cy1:cy2, cx1:cx2]
             pid, distance = recognize(crop)
             profile_id = None
             if pid is not None and pid in names:
@@ -649,7 +685,9 @@ class Camera:
                 seen_now.add(bucket)
                 self._seen_streak[bucket] = self._seen_streak.get(bucket, 0) + 1
                 cached = self._unknown_cache.get(bucket)
-                if cached and now - cached[1] < 2 and \
+                if not good:
+                    profile_id = None  # খারাপ ছবি দিয়ে প্রোফাইল/এন্ট্রি নয়
+                elif cached and now - cached[1] < 2 and \
                         now - self._last_unknown_sample.get(bucket, 0) < sample_gap:
                     profile_id = cached[0]
                 elif self._seen_streak.get(bucket, 0) >= 2:
@@ -677,7 +715,7 @@ class Camera:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
             self._cached_boxes[-1] = (x, y, fw, fh, color, label)
             # পরপর ৩ ফ্রেমে দেখা + cooldown পার হলেই এন্ট্রি
-            if self._seen_streak[key] >= 3 and \
+            if (pid is not None or good) and self._seen_streak[key] >= 3 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
                 unknown_gap = float(CONFIG.get(
                     "unknown_entry_cooldown_seconds", 60))
@@ -776,7 +814,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v1.9.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.0.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
