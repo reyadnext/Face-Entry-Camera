@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.1.0
+Face Entry Camera v2.2.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -49,7 +49,7 @@ DEFAULT_CONFIG = {
     "cooldown_minutes": 5,         # একই ব্যক্তির আবার এন্ট্রি হতে এত মিনিট অপেক্ষা
     "threshold": 75,
     "detect_threshold": 0.65,
-    "recognize_cosine": 0.40,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
+    "recognize_cosine": 0.50,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
     "unknown_match_cosine": 0.42,  # অচেনা প্রোফাইলে মেলানোর মিল
     "unknown_sample_seconds": 20,
     "unknown_entry_cooldown_seconds": 60,  # অচেনা এন্ট্রির মাঝে কমপক্ষে এই বিরতি  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
@@ -331,13 +331,15 @@ def recognize(face_gray):
     if _person_embeddings:
         embedding = face_embedding(face_gray)
         if embedding is not None:
-            best_id, best_score = None, -1.0
-            for pid, stored in _person_embeddings.items():
-                score = float(np.dot(embedding, stored))
-                if score > best_score:
-                    best_id, best_score = pid, score
+            scores = sorted(
+                ((float(np.dot(embedding, stored)), pid)
+                 for pid, stored in _person_embeddings.items()),
+                reverse=True)
+            best_score, best_id = scores[0]
+            second = scores[1][0] if len(scores) > 1 else -1.0
             distance = (1.0 - best_score) * 100
-            if best_score >= float(CONFIG.get("recognize_cosine", 0.40)):
+            if best_score >= float(CONFIG.get("recognize_cosine", 0.50)) \
+                    and best_score - second >= 0.05:
                 return int(best_id), float(distance)
             return None, float(distance)
     with _recognizer_lock:
@@ -698,7 +700,7 @@ class Camera:
                 cx2 = min(frame.shape[1], x + fw + pad_x)
                 cy2 = min(frame.shape[0], y + fh + pad_y)
                 crop = frame[cy1:cy2, cx1:cx2]
-            pid, distance = recognize(crop)
+            pid, distance = recognize(crop) if good else (None, None)
             profile_id = None
             if pid is not None and pid in names:
                 key, name, color = pid, names[pid], (0, 200, 0)
@@ -839,7 +841,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.1.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.2.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -2029,6 +2031,8 @@ def settings():
             0.4, request.form.get("detect_threshold", type=float) or 0.65))
         CONFIG["unknown_match_cosine"] = min(0.9, max(
             0.2, request.form.get("unknown_match_cosine", type=float) or 0.42))
+        CONFIG["recognize_cosine"] = min(0.9, max(
+            0.3, request.form.get("recognize_cosine", type=float) or 0.50))
         new_pw = request.form.get("new_password", "").strip()
         if new_pw:
             CONFIG["admin_password_hash"] = generate_password_hash(new_pw)
@@ -2047,6 +2051,8 @@ def settings():
     <input name="threshold" type="number" min="30" max="120" value="{threshold}">
     <label>মুখ ধরার সংবেদনশীলতা (0.4–0.9; কম = দূরের ছোট মুখও ধরে, বেশি = ভুল বাক্স কম)</label>
     <input name="detect_threshold" type="number" step="0.05" min="0.4" max="0.9" value="{detect}">
+    <label>নাম চেনার কড়াকড়ি (0.3–0.9; বেশি = কড়া, ভুল নাম কম; কম = সহজে চেনে কিন্তু ভুল হতে পারে)</label>
+    <input name="recognize_cosine" type="number" step="0.05" min="0.3" max="0.9" value="{rmatch}">
     <label>অচেনা প্রোফাইলে ছবি মেলানোর কড়াকড়ি (0.2–0.9; বেশি = একই মানুষের ছবি আলাদা প্রোফাইলে যেতে পারে, কম = দুই মানুষ এক প্রোফাইলে মিশতে পারে)</label>
     <input name="unknown_match_cosine" type="number" step="0.05" min="0.2" max="0.9" value="{umatch}">
     <label><input type="checkbox" name="log_unknown" style="width:auto" {unknown}>
@@ -2059,6 +2065,7 @@ def settings():
                threshold=CONFIG["threshold"],
                detect=CONFIG.get("detect_threshold", 0.65),
                umatch=CONFIG.get("unknown_match_cosine", 0.42),
+               rmatch=CONFIG.get("recognize_cosine", 0.50),
                unknown="checked" if CONFIG["log_unknown"] else "")
     return page("সেটিংস", body)
 
