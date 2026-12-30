@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.4.0
+Face Entry Camera v2.5.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -68,6 +68,12 @@ def load_config():
         except Exception:
             pass
     changed = False
+    if cfg.get("recognize_cosine") == 0.40:  # পুরনো ঢিলা মান
+        cfg["recognize_cosine"] = 0.50
+        changed = True
+    if cfg.get("unknown_match_cosine") == 0.50:  # পুরনো কড়া মান
+        cfg["unknown_match_cosine"] = 0.42
+        changed = True
     if not cfg["admin_password_hash"]:
         cfg["admin_password_hash"] = generate_password_hash("admin123")
         changed = True
@@ -476,7 +482,7 @@ def _save_unknown_sample(profile_id, crop_gray):
     return fname
 
 
-def assign_unknown(crop_gray, save_sample=True):
+def assign_unknown(crop_gray, save_sample=True, allow_new=True):
     """অচেনা মুখকে আগের প্রোফাইলে মেলায়, না মিললে নতুন প্রোফাইল বানায়।
     profile_id বা None (মডেল না থাকলে) ফেরত দেয়।"""
     embedding = face_embedding(crop_gray)
@@ -538,9 +544,9 @@ def assign_unknown(crop_gray, save_sample=True):
             conn.commit()
             conn.close()
             return best_id
-        if min(crop_gray.shape[:2]) < 40:
+        if not allow_new or min(crop_gray.shape[:2]) < 40:
             conn.close()
-            return None
+            return None  # পরিষ্কার ছবি না পেলে নতুন প্রোফাইল নয়
         cur = conn.execute(
             "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
             " embedding, cover, sample_embeddings) VALUES(?,?,0,?,'',?)",
@@ -730,9 +736,11 @@ class Camera:
                 elif cached and now - cached[1] < 2:
                     profile_id = cached[0]
                 elif self._seen_streak.get(bucket, 0) >= 2:
+                    clear = good >= 2 and crop_sharpness(crop) >= 50
                     save = (now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
-                            and good >= 2 and crop_sharpness(crop) >= 50)
-                    profile_id = assign_unknown(crop, save_sample=save)
+                            and clear)
+                    profile_id = assign_unknown(crop, save_sample=save,
+                                                allow_new=clear)
                     if save and profile_id:
                         self._last_unknown_sample[bucket] = now
                     self._unknown_cache[bucket] = (profile_id, now)
@@ -755,7 +763,7 @@ class Camera:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
             self._cached_boxes[-1] = (x, y, fw, fh, color, label)
             # পরপর ৩ ফ্রেমে দেখা + cooldown পার হলেই এন্ট্রি
-            if (pid is not None or good) and self._seen_streak[key] >= 3 and \
+            if (pid is not None or profile_id) and self._seen_streak[key] >= 3 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
                 unknown_gap = float(CONFIG.get(
                     "unknown_entry_cooldown_seconds", 60))
@@ -854,7 +862,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.4.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.5.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
