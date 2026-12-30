@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.7.0
+Face Entry Camera v2.8.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -52,7 +52,7 @@ DEFAULT_CONFIG = {
     "recognize_cosine": 0.50,      # নিবন্ধিত মুখ চেনার মিল (বেশি = কড়া)
     "unknown_match_cosine": 0.42,  # অচেনা প্রোফাইলে মেলানোর মিল
     "unknown_sample_seconds": 20,
-    "unknown_entry_cooldown_seconds": 60,  # অচেনা এন্ট্রির মাঝে কমপক্ষে এই বিরতি  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
+    "unknown_entry_cooldown_seconds": 20,  # অচেনা এন্ট্রির মাঝে কমপক্ষে এই বিরতি  # অচেনা ছবি জমানোর বিরতি  # মুখ ধরার সংবেদনশীলতা (0.5-0.9; কম = ছোট মুখও ধরে)               # LBPH দূরত্ব; কম = কড়া মিল, বেশি = সহজে চেনে
     "log_unknown": True,           # অচেনা মুখও এন্ট্রি লগে রাখবে কিনা
     "admin_password_hash": "",     # প্রথম চালুতে admin123 বসে
     "secret_key": "",
@@ -70,6 +70,9 @@ def load_config():
     changed = False
     if cfg.get("recognize_cosine") == 0.40:  # পুরনো ঢিলা মান
         cfg["recognize_cosine"] = 0.50
+        changed = True
+    if cfg.get("unknown_entry_cooldown_seconds") == 60:
+        cfg["unknown_entry_cooldown_seconds"] = 20
         changed = True
     if cfg.get("unknown_match_cosine") == 0.50:  # পুরনো কড়া মান
         cfg["unknown_match_cosine"] = 0.42
@@ -768,10 +771,11 @@ class Camera:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
             self._cached_boxes[-1] = (x, y, fw, fh, color, label)
             # পরপর ৩ ফ্রেমে দেখা + cooldown পার হলেই এন্ট্রি
-            if (pid is not None or profile_id) and self._seen_streak[key] >= 3 and \
+            if (pid is not None or profile_id or good) and \
+                    self._seen_streak[key] >= 2 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
                 unknown_gap = float(CONFIG.get(
-                    "unknown_entry_cooldown_seconds", 60))
+                    "unknown_entry_cooldown_seconds", 20))
                 if pid is None and not unknown_entry_allowed(
                         self.name, unknown_gap):
                     pass  # অচেনা এন্ট্রির ভিড় ঠেকাতে বিরতি
@@ -867,7 +871,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.7.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.8.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
