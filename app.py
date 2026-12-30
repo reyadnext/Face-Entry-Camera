@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.6.0
+Face Entry Camera v2.7.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -512,9 +512,10 @@ def assign_unknown(crop_gray, save_sample=True, allow_new=True):
             except Exception:
                 pass
             score = 0.6 * mean_score + 0.4 * sample_max
-            if score > best_score:
+            needed = threshold + 0.13 if p["sample_count"] >= 15 else threshold
+            if score >= needed and score > best_score:
                 best_id, best_score = p["id"], score
-        if best_id is not None and best_score >= threshold:
+        if best_id is not None:
             row = conn.execute("SELECT * FROM unknown_profiles WHERE id=?",
                                (best_id,)).fetchone()
             count = row["sample_count"]
@@ -753,6 +754,8 @@ class Camera:
             seen_now.add(key)
             if not (pid is None and key.startswith("u@")):
                 self._seen_streak[key] = self._seen_streak.get(key, 0) + 1
+            if not good and pid is None:
+                continue  # অস্পষ্ট/মাথার পেছনে বাক্স নয়
             cv2.rectangle(frame, (x, y), (x + fw, y + fh), color, 2)
             self._cached_boxes.append((x, y, fw, fh, color, ""))
             if pid is not None:
@@ -864,7 +867,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.6.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.7.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
