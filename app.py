@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.2.0
+Face Entry Camera v2.3.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -224,24 +224,36 @@ def face_quality(f, frame_w, frame_h):
     x, y, fw, fh = float(f[0]), float(f[1]), float(f[2]), float(f[3])
     score = float(f[14]) if len(f) > 14 else 0.0
     if score < 0.80 or fw < 50 or fh < 50:
-        return False
+        return 0
     if fw > 0.45 * frame_w or fh > 0.65 * frame_h:
-        return False
+        return 0
     if x < 4 or y < 4 or x + fw > frame_w - 4 or y + fh > frame_h - 4:
-        return False
+        return 0
     if not 0.7 <= fw / max(fh, 1) <= 1.4:
-        return False
+        return 0
     if len(f) < 14:
-        return False
+        return 0
     r_eye, l_eye = (float(f[4]), float(f[5])), (float(f[6]), float(f[7]))
     nose = (float(f[8]), float(f[9]))
     r_mouth, l_mouth = (float(f[10]), float(f[11])), (float(f[12]), float(f[13]))
     eye_dist = abs(l_eye[0] - r_eye[0])
     if not 0.22 <= eye_dist / max(fw, 1) <= 0.65:
-        return False
+        return 0
     if not (max(r_eye[1], l_eye[1]) < nose[1] < min(r_mouth[1], l_mouth[1])):
-        return False
-    return True
+        return 0
+    if score >= 0.88 and fw >= 70 and 0.30 <= eye_dist / max(fw, 1) <= 0.55:
+        return 2  # একদম পরিষ্কার — প্রোফাইলের ছবি হিসেবে রাখা যাবে
+    return 1
+
+
+def crop_sharpness(crop):
+    """ছবি কতটা ঝকঝকে (blur হলে কম)।"""
+    try:
+        gray = crop if len(crop.shape) == 2 else cv2.cvtColor(
+            crop, cv2.COLOR_BGR2GRAY)
+        return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    except Exception:
+        return 0.0
 
 
 def detect_faces_detailed(img):
@@ -274,7 +286,7 @@ def detect_faces_detailed(img):
         except Exception:
             pass
     gray = cv2.equalizeHist(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY))
-    return [(int(x), int(y), int(fw), int(fh), fw >= 60, None)
+    return [(int(x), int(y), int(fw), int(fh), (2 if fw >= 90 else 1 if fw >= 60 else 0), None)
             for (x, y, fw, fh) in CASCADE.detectMultiScale(
                 gray, scaleFactor=1.1, minNeighbors=6, minSize=(40, 40))]
 
@@ -514,7 +526,7 @@ def assign_unknown(crop_gray, save_sample=True):
                     np.max(np.array(vectors) @ embedding)) >= 0.92
                 if not duplicate:
                     fname = _save_unknown_sample(best_id, crop_gray)
-                    cover = cover or fname
+                    cover = fname  # সবচেয়ে পরিষ্কার ছবিটাই কভার হবে
                     count += 1
                     samples = (samples + [embedding.tolist()])[-30:]
             conn.execute(
@@ -718,7 +730,8 @@ class Camera:
                         now - self._last_unknown_sample.get(bucket, 0) < sample_gap:
                     profile_id = cached[0]
                 elif self._seen_streak.get(bucket, 0) >= 2:
-                    save = now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
+                    save = (now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
+                            and good >= 2 and crop_sharpness(crop) >= 50)
                     profile_id = assign_unknown(crop, save_sample=save)
                     if save and profile_id:
                         self._last_unknown_sample[bucket] = now
@@ -841,7 +854,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.2.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.3.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
