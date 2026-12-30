@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.3.0
+Face Entry Camera v2.4.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -308,7 +308,7 @@ def train_recognizer():
             for fn in sorted(os.listdir(folder)):
                 if not fn.lower().endswith(".jpg"):
                     continue
-                img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_GRAYSCALE)
+                img = cv2.imread(os.path.join(folder, fn), cv2.IMREAD_COLOR)
                 if img is None:
                     continue
                 images.append(cv2.resize(img, (FACE_SIZE, FACE_SIZE)))
@@ -326,10 +326,11 @@ def train_recognizer():
             mean = np.mean(feats, axis=0)
             embeddings[pid] = mean / np.linalg.norm(mean)
     _person_embeddings = embeddings
+    gray_images = [cv2.cvtColor(i, cv2.COLOR_BGR2GRAY) for i in images]
     with _recognizer_lock:
-        if images:
+        if gray_images:
             rec = cv2.face.LBPHFaceRecognizer_create()
-            rec.train(images, np.array(labels))
+            rec.train(gray_images, np.array(labels))
             _recognizer = rec
             _trained_person_ids = set(labels)
         else:
@@ -726,8 +727,7 @@ class Camera:
                 cached = self._unknown_cache.get(bucket)
                 if not good:
                     profile_id = None  # খারাপ ছবি দিয়ে প্রোফাইল/এন্ট্রি নয়
-                elif cached and now - cached[1] < 2 and \
-                        now - self._last_unknown_sample.get(bucket, 0) < sample_gap:
+                elif cached and now - cached[1] < 2:
                     profile_id = cached[0]
                 elif self._seen_streak.get(bucket, 0) >= 2:
                     save = (now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
@@ -854,7 +854,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.3.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.4.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -1020,10 +1020,8 @@ def video_feed(cam_id=None):
     return Response(gen(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
-def save_face_sample(person_id, gray, face_box):
-    x, y, w, h = face_box
-    crop = cv2.GaussianBlur(
-        cv2.resize(gray[y:y + h, x:x + w], (FACE_SIZE, FACE_SIZE)), (3, 3), 0)
+def save_face_sample(person_id, crop):
+    crop = cv2.resize(crop, (FACE_SIZE, FACE_SIZE))
     folder = os.path.join(FACES_DIR, str(person_id))
     os.makedirs(folder, exist_ok=True)
     fname = "{}_{}.jpg".format(int(time.time() * 1000), secrets.token_hex(2))
@@ -1045,11 +1043,13 @@ def capture():
             with worker.lock:
                 frame = None if worker.raw_frame is None else worker.raw_frame.copy()
         if frame is not None:
-            gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            faces = detect_faces(frame)
-            if len(faces):
-                largest = max(faces, key=lambda f: f[2] * f[3])
-                save_face_sample(pid, gray, largest)
+            faces = [f for f in detect_faces_detailed(frame) if f[4] >= 1]
+            if faces:
+                x, y, fw, fh, good, row = max(faces, key=lambda f: f[2] * f[3])
+                crop = aligned_face_crop(frame, row)
+                if crop is None:
+                    crop = frame[y:y + fh, x:x + fw]
+                save_face_sample(pid, crop)
                 saved += 1
         time.sleep(0.35)
     if saved:
@@ -1189,12 +1189,15 @@ def upload_photos(pid):
         if img is None:
             failed += 1
             continue
-        gray = cv2.equalizeHist(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
-        faces = detect_faces(img)
-        if not len(faces):
+        faces = [f for f in detect_faces_detailed(img) if f[4] >= 1]
+        if not faces:
             failed += 1
             continue
-        save_face_sample(pid, gray, max(faces, key=lambda b: b[2] * b[3]))
+        x, y, fw, fh, good, row = max(faces, key=lambda f: f[2] * f[3])
+        crop = aligned_face_crop(img, row)
+        if crop is None:
+            crop = img[y:y + fh, x:x + fw]
+        save_face_sample(pid, crop)
         saved += 1
     if saved:
         train_recognizer()
