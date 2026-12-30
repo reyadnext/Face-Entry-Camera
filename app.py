@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.5.0
+Face Entry Camera v2.6.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -247,8 +247,10 @@ def face_quality(f, frame_w, frame_h):
         return 0
     if not (max(r_eye[1], l_eye[1]) < nose[1] < min(r_mouth[1], l_mouth[1])):
         return 0
-    if score >= 0.88 and fw >= 70 and 0.30 <= eye_dist / max(fw, 1) <= 0.55:
-        return 2  # একদম পরিষ্কার — প্রোফাইলের ছবি হিসেবে রাখা যাবে
+    eye_mid = (r_eye[0] + l_eye[0]) / 2
+    if score >= 0.88 and fw >= 70 and 0.35 <= eye_dist / max(fw, 1) <= 0.52 \
+            and abs(nose[0] - eye_mid) <= 0.08 * fw:
+        return 2  # একদম পরিষ্কার সামনের মুখ — প্রোফাইলের ছবি রাখা যাবে
     return 1
 
 
@@ -862,7 +864,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.5.0</b>"
+        nav = ("<nav><b>📷 Face Entry v2.6.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -1527,7 +1529,7 @@ def _profile_vectors(row):
 def auto_merge_unknowns():
     """একই ব্যক্তির আলাদা অচেনা প্রোফাইলগুলো এক করে দেয়।
     কয়টা প্রোফাইল মিলিয়ে দেওয়া হলো তা ফেরত দেয়।"""
-    threshold = float(CONFIG.get("unknown_match_cosine", 0.42))
+    threshold = max(float(CONFIG.get("unknown_match_cosine", 0.42)), 0.55)
     merged_total = 0
     with _unknown_lock:
         while True:
@@ -1558,7 +1560,8 @@ def auto_merge_unknowns():
                         continue
                     best_pair = float(np.max(a @ b.T))
                     score = 0.6 * float(np.dot(ma, mb)) + 0.4 * best_pair
-                    if score >= threshold:
+                    if score >= threshold and \
+                            profiles[i]["sample_count"] < 30:
                         pair = (profiles[i], profiles[j])  # বড়টাতে ছোটটা যাবে
                         break
                 if pair:
