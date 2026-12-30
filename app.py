@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v3.0.0
+Face Entry Camera v3.1.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -651,7 +651,8 @@ def unknown_entry_allowed(camera_name, gap_seconds):
     conn = get_db()
     row = conn.execute(
         "SELECT MAX(entry_time) t FROM entries"
-        " WHERE person_id IS NULL AND camera_name=?",
+        " WHERE camera_name=? AND (person_id IS NULL OR"
+        " entry_time >= datetime('now','localtime','-10 seconds'))",
         (camera_name,)).fetchone()
     conn.close()
     if not row or not row["t"]:
@@ -929,7 +930,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v3.0.0</b>"
+        nav = ("<nav><b>📷 Face Entry v3.1.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
