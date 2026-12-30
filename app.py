@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v1.8.0
+Face Entry Camera v1.9.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -507,6 +507,23 @@ def placeholder_frame(text="Camera not connected"):
     return frame
 
 
+def unknown_entry_allowed(camera_name, gap_seconds):
+    """শেষ অচেনা এন্ট্রির পর বিরতি পার হয়েছে কিনা (DB থেকে, সব কপির জন্য)।"""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT MAX(entry_time) t FROM entries"
+        " WHERE person_id IS NULL AND camera_name=?",
+        (camera_name,)).fetchone()
+    conn.close()
+    if not row or not row["t"]:
+        return True
+    try:
+        last = datetime.strptime(row["t"], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True
+    return (datetime.now() - last).total_seconds() >= gap_seconds
+
+
 class Camera:
     """ব্যাকগ্রাউন্ড থ্রেডে ক্যামেরা পড়ে, ফেস চেনে, এন্ট্রি লগ করে।"""
 
@@ -543,6 +560,9 @@ class Camera:
         if str(source).strip().isdigit():
             cap = cv2.VideoCapture(int(source))
         else:
+            os.environ.setdefault(
+                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0")
             cap = cv2.VideoCapture(str(source).strip(), cv2.CAP_FFMPEG)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
@@ -585,7 +605,7 @@ class Camera:
                 self._stop.wait(2)
 
     def _set_frame(self, frame, raw=None):
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
         with self.lock:
             if ok:
                 self.latest_jpeg = buf.tobytes()
@@ -596,6 +616,19 @@ class Camera:
         h, w = frame.shape[:2]
         if w > 1280:
             frame = cv2.resize(frame, (1280, int(h * 1280 / w)))
+        now_ts = time.time()
+        if now_ts - getattr(self, "_last_detect", 0) < 0.15 and \
+                getattr(self, "_cached_boxes", None) is not None:
+            for (x, y, fw, fh, color, label) in self._cached_boxes:
+                cv2.rectangle(frame, (x, y), (x + fw, y + fh), color, 2)
+                cv2.putText(frame, label, (x, max(20, y - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+            cv2.putText(frame, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        (10, frame.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6, (255, 255, 255), 2)
+            return frame
+        self._last_detect = now_ts
+        self._cached_boxes = []
         gray = cv2.equalizeHist(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
         faces = detect_faces(frame)
         seen_now = set()
@@ -633,6 +666,7 @@ class Camera:
             if not (pid is None and key.startswith("u@")):
                 self._seen_streak[key] = self._seen_streak.get(key, 0) + 1
             cv2.rectangle(frame, (x, y), (x + fw, y + fh), color, 2)
+            self._cached_boxes.append((x, y, fw, fh, color, ""))
             if pid is not None:
                 label = name if all(ord(c) < 128 for c in name) else "ID {}".format(key)
             else:
@@ -641,13 +675,14 @@ class Camera:
                 label += " ({:.0f})".format(distance)
             cv2.putText(frame, label, (x, max(20, y - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+            self._cached_boxes[-1] = (x, y, fw, fh, color, label)
             # পরপর ৩ ফ্রেমে দেখা + cooldown পার হলেই এন্ট্রি
             if self._seen_streak[key] >= 3 and \
                     now - self._last_entry.get(key, 0) >= cooldown:
                 unknown_gap = float(CONFIG.get(
                     "unknown_entry_cooldown_seconds", 60))
-                if pid is None and now - getattr(
-                        self, "_last_unknown_entry", 0) < unknown_gap:
+                if pid is None and not unknown_entry_allowed(
+                        self.name, unknown_gap):
                     pass  # অচেনা এন্ট্রির ভিড় ঠেকাতে বিরতি
                 elif pid is not None or CONFIG["log_unknown"]:
                     log_entry(pid, name, frame, distance,
@@ -741,7 +776,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v1.8.0</b>"
+        nav = ("<nav><b>📷 Face Entry v1.9.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
@@ -1540,6 +1575,9 @@ def recluster_profile(uid):
         best, best_score = None, -1.0
         for cluster in clusters:
             score = float(np.dot(feat, cluster[0]))
+            anchor = float(np.dot(feat, cluster[2]))
+            if anchor < threshold - 0.05:
+                continue
             if score > best_score:
                 best, best_score = cluster, score
         if best is not None and best_score >= threshold:
@@ -1547,14 +1585,14 @@ def recluster_profile(uid):
             merged = best[0] * min(len(best[1]), 5) + feat
             best[0] = merged / np.linalg.norm(merged)
         else:
-            clusters.append([feat, [fn]])
+            clusters.append([feat, [fn], feat])
     clusters = [c for c in clusters if len(c[1]) >= 2]
     if len(clusters) < 2:
         return 0
     clusters.sort(key=lambda c: len(c[1]), reverse=True)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     created = 0
-    for _mean, members in clusters[1:]:
+    for _mean, members, _anchor in clusters[1:]:
         conn = get_db()
         cur = conn.execute(
             "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
@@ -1982,7 +2020,28 @@ def api_status():
 init_db()
 train_recognizer()
 
+_instance_lock = None
+
+
+def acquire_single_instance():
+    """একই সফটওয়্যার দুইবার চালু হলে দ্বিতীয়টা থামিয়ে দেয়।"""
+    global _instance_lock
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 50099))
+        sock.listen(1)
+    except OSError:
+        print("Face Entry ইতিমধ্যে চলছে! আগের window-টা আগে বন্ধ করুন, "
+              "তারপর আবার চালান।", flush=True)
+        return False
+    _instance_lock = sock
+    return True
+
+
 if __name__ == "__main__":
+    if not acquire_single_instance():
+        raise SystemExit(1)
     run_cleanup_in_background()
     manager.sync()
     if not os.environ.get("FACE_ENTRY_NO_BROWSER"):
