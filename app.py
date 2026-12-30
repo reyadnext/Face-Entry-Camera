@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Face Entry Camera v2.8.0
+Face Entry Camera v3.0.0
 IP ক্যামেরা / ওয়েবক্যামের সামনে কেউ এলে ফেস চিনে নাম + সময়সহ এন্ট্রি লগ রাখে।
 
 চালানো:  python app.py   (অথবা Windows-এ start.bat ডাবল-ক্লিক)
@@ -140,6 +140,9 @@ def init_db():
     """)
     # পুরনো ডেটাবেসে নতুন কলাম যোগ (v1.1 মাইগ্রেশন)
     ucols = [r[1] for r in conn.execute("PRAGMA table_info(unknown_profiles)")]
+    if ucols and "body_feature" not in ucols:
+        conn.execute("ALTER TABLE unknown_profiles"
+                     " ADD COLUMN body_feature TEXT DEFAULT ''")
     if ucols and "sample_embeddings" not in ucols:
         conn.execute("ALTER TABLE unknown_profiles"
                      " ADD COLUMN sample_embeddings TEXT DEFAULT '[]'")
@@ -487,7 +490,33 @@ def _save_unknown_sample(profile_id, crop_gray):
     return fname
 
 
-def assign_unknown(crop_gray, save_sample=True, allow_new=True):
+def body_feature(frame, x, y, fw, fh):
+    """মুখের নিচের শরীর/পোশাকের রঙের feature (কালো শার্ট ইত্যাদি)।
+    উপরের ও নিচের অংশের HSV histogram — খুব fast, latency বাড়ে না।"""
+    try:
+        h, w = frame.shape[:2]
+        bw = int(fw * 2.4)
+        bx1 = max(0, int(x + fw / 2 - bw / 2))
+        bx2 = min(w, bx1 + bw)
+        by1 = min(h, y + fh)
+        by2 = min(h, by1 + int(fh * 3.2))
+        if bx2 - bx1 < 20 or by2 - by1 < 30:
+            return None
+        body = cv2.resize(frame[by1:by2, bx1:bx2], (64, 128))
+        hsv = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)
+        parts = []
+        for part in (hsv[:64], hsv[64:]):
+            hist = cv2.calcHist([part], [0, 1, 2], None,
+                                [12, 4, 4], [0, 180, 0, 256, 0, 256])
+            parts.append(hist.flatten())
+        feat = np.concatenate(parts).astype(np.float64)
+        norm = np.linalg.norm(feat)
+        return feat / norm if norm else None
+    except Exception:
+        return None
+
+
+def assign_unknown(crop_gray, save_sample=True, allow_new=True, body=None):
     """অচেনা মুখকে আগের প্রোফাইলে মেলায়, না মিললে নতুন প্রোফাইল বানায়।
     profile_id বা None (মডেল না থাকলে) ফেরত দেয়।"""
     embedding = face_embedding(crop_gray)
@@ -515,6 +544,18 @@ def assign_unknown(crop_gray, save_sample=True, allow_new=True):
             except Exception:
                 pass
             score = 0.6 * mean_score + 0.4 * sample_max
+            if body is not None:
+                try:
+                    stored_body = np.array(
+                        json.loads(p["body_feature"] or "[]"),
+                        dtype=np.float64)
+                    if stored_body.shape == body.shape:
+                        body_score = float(np.dot(body, stored_body))
+                        if body_score < 0.35 and score < 0.75:
+                            continue  # পোশাক একদম আলাদা + মুখও নিশ্চিত নয়
+                        score = 0.7 * score + 0.3 * body_score
+                except Exception:
+                    pass
             needed = threshold + 0.13 if p["sample_count"] >= 15 else threshold
             if score >= needed and score > best_score:
                 best_id, best_score = p["id"], score
@@ -542,11 +583,25 @@ def assign_unknown(crop_gray, save_sample=True, allow_new=True):
                     cover = fname  # সবচেয়ে পরিষ্কার ছবিটাই কভার হবে
                     count += 1
                     samples = (samples + [embedding.tolist()])[-30:]
+            body_json = row["body_feature"] or ""
+            if body is not None and save_sample:
+                try:
+                    old_body = np.array(json.loads(body_json or "[]"),
+                                        dtype=np.float64)
+                    if old_body.shape == body.shape:
+                        merged_body = old_body * min(count, 5) + body
+                        merged_body = merged_body / np.linalg.norm(merged_body)
+                        body_json = json.dumps(merged_body.tolist())
+                    else:
+                        body_json = json.dumps(body.tolist())
+                except Exception:
+                    body_json = json.dumps(body.tolist())
             conn.execute(
                 "UPDATE unknown_profiles SET embedding=?, sample_count=?,"
-                " last_seen=?, cover=?, sample_embeddings=? WHERE id=?",
+                " last_seen=?, cover=?, sample_embeddings=?, body_feature=?"
+                " WHERE id=?",
                 (json.dumps(merged.tolist()), count, now, cover,
-                 json.dumps(samples), best_id))
+                 json.dumps(samples), body_json, best_id))
             conn.commit()
             conn.close()
             return best_id
@@ -555,9 +610,11 @@ def assign_unknown(crop_gray, save_sample=True, allow_new=True):
             return None  # পরিষ্কার ছবি না পেলে নতুন প্রোফাইল নয়
         cur = conn.execute(
             "INSERT INTO unknown_profiles(created_at, last_seen, sample_count,"
-            " embedding, cover, sample_embeddings) VALUES(?,?,0,?,'',?)",
+            " embedding, cover, sample_embeddings, body_feature)"
+            " VALUES(?,?,0,?,'',?,?)",
             (now, now, json.dumps(embedding.tolist()),
-             json.dumps([embedding.tolist()])))
+             json.dumps([embedding.tolist()]),
+             json.dumps(body.tolist()) if body is not None else ""))
         profile_id = cur.lastrowid
         fname = _save_unknown_sample(profile_id, crop_gray)
         conn.execute(
@@ -745,8 +802,9 @@ class Camera:
                     clear = good >= 2 and crop_sharpness(crop) >= 50
                     save = (now - self._last_unknown_sample.get(bucket, 0) >= sample_gap
                             and clear)
-                    profile_id = assign_unknown(crop, save_sample=save,
-                                                allow_new=clear)
+                    profile_id = assign_unknown(
+                        crop, save_sample=save, allow_new=clear,
+                        body=body_feature(frame, x, y, fw, fh))
                     if save and profile_id:
                         self._last_unknown_sample[bucket] = now
                     self._unknown_cache[bucket] = (profile_id, now)
@@ -871,7 +929,7 @@ def page(title, body):
         status = ('<span class="ok">● {}/{} ক্যামেরা চলছে</span>'.format(online, total)
                   if online else
                   '<span class="bad">● ক্যামেরা বন্ধ ({}/{})</span>'.format(online, total))
-        nav = ("<nav><b>📷 Face Entry v2.8.0</b>"
+        nav = ("<nav><b>📷 Face Entry v3.0.0</b>"
                '<a href="/">ড্যাশবোর্ড</a><a href="/live">লাইভ ক্যামেরা</a>'
                '<a href="/cameras">ক্যামেরা</a>'
                '<a href="/persons">ব্যক্তি যোগ</a>'
